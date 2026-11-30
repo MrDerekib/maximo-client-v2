@@ -105,7 +105,7 @@ class WorkorderStartUiTests(TestCase):
         ui.selected_ot = Mock(return_value='4314531')
         ui.add_role_action_menus = Mock()
         menu = Mock()
-        with patch('ui_qt.QMenu',return_value=menu):
+        with patch('ui_qt.QMenu',return_value=menu), patch('ui_qt.get_internal_sat_orders',return_value=[]):
             MaximoDesktopWindow.show_context_menu(ui, Mock())
         labels = [call.args[0] for call in menu.addAction.call_args_list]
         ui.add_role_action_menus.assert_called_once_with(menu)
