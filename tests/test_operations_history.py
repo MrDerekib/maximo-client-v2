@@ -45,7 +45,7 @@ class OperationsHistoryTests(TestCase):
             window.cfg.warehouse_enabled = True
             window._refresh_operations()
             self.assertEqual(window.operations_button.text(), 'Operaciones · 1 pendiente')
-            with patch('warehouse_ui.WarehouseBatchDialog.start_reverification') as recheck:
+            with patch('warehouse_ui.WarehouseBatchDialog.start_recovery') as recheck:
                 window.operations_button.click()
                 dialog = window._operations_dialog
                 self.assertEqual(dialog.view.currentText(), 'Pendientes')

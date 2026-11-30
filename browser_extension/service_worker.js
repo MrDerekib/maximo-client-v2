@@ -1,8 +1,9 @@
 "use strict";
 
-if (typeof importScripts === "function") importScripts("panel_bridge.js", "panel_visibility.js", "panel_worker.js", "workflow_logic.js", "report_brand.js", "vendor/pdf-lib.min.js", "pdf_merge.js");
+if (typeof importScripts === "function") importScripts("panel_bridge.js", "panel_visibility.js", "panel_worker.js", "workflow_logic.js", "report_selector.js", "report_brand.js", "vendor/pdf-lib.min.js", "pdf_merge.js");
 
 const partLogic = typeof module !== "undefined" ? require("./workflow_logic.js") : globalThis.MaximoPartLogic;
+const reportSelector = typeof module !== "undefined" ? require("./report_selector.js") : globalThis.MaximoReportSelector;
 
 const JOB_KEY = "activePrintJob";
 const JOB_TTL_MS = 3 * 60 * 1000;
@@ -230,39 +231,18 @@ async function handleMessage(message, sender) {
     if (message.jobId !== job.id || tab.id !== job.sourceTabId) {
       throw new Error("La lista de informes no pertenece a la OT solicitada.");
     }
-    const [execution] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: "MAIN",
-      func: () => {
-        const dialog = document.getElementById("reportFilesWO_TR-dialog_inner");
-        if (!dialog || !dialog.getClientRects().length) return { clicked: false, reason: "dialog" };
-        const textMatches = element => element.getClientRects().length &&
-          element.textContent.replace(/\s+/g, " ").trim() === "Parte de reparación";
-        const candidates = [...dialog.querySelectorAll("[id$='_ttxt-lb[R:1]']")];
-        const target = candidates.find(element =>
-          element.id.includes("_tdrow_") && textMatches(element));
-        if (!target) return { clicked: false, reason: "report" };
-        target.scrollIntoView({ block: "center" });
-        target.focus?.();
-        const eventOptions = { bubbles: true, cancelable: true, composed: true, button: 0 };
-        if (typeof PointerEvent === "function") {
-          target.dispatchEvent(new PointerEvent("pointerdown", { ...eventOptions, buttons: 1, pointerId: 1, pointerType: "mouse", isPrimary: true }));
-        }
-        target.dispatchEvent(new MouseEvent("mousedown", { ...eventOptions, buttons: 1 }));
-        if (typeof PointerEvent === "function") {
-          target.dispatchEvent(new PointerEvent("pointerup", { ...eventOptions, buttons: 0, pointerId: 1, pointerType: "mouse", isPrimary: true }));
-        }
-        target.dispatchEvent(new MouseEvent("mouseup", { ...eventOptions, buttons: 0 }));
-        target.click();
-        return { clicked: true, targetId: target.id };
-      }
+    return reportSelector.selectRepairReport(async parameters => {
+      const [execution] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id }, world: "MAIN",
+        func: reportSelector.reportSelectorStep, args: [{ ...parameters, ot: job.ot }]
+      });
+      return execution?.result;
+    }, async () => {
+      const current = await readJob();
+      if (!current || current.id !== job.id || current.sourceTabId !== tab.id ||
+          current.ot !== job.ot || current.variantIndex !== job.variantIndex)
+        throw new Error("El trabajo de impresión cambió; no se seleccionará ningún informe.");
     });
-    if (!execution?.result?.clicked) {
-      throw new Error(execution?.result?.reason === "dialog"
-        ? "Ya no está abierta «Informes y programaciones»."
-        : "No se encontró «Parte de reparación» en la lista de informes.");
-    }
-    return { clicked: true };
   }
 
   if (message.type === "FILL_REPORT_OT") {

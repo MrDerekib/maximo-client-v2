@@ -1,5 +1,45 @@
 # Historial de cambios
 
+## 1.6.0 — SAT interno de Almacén y operaciones más fiables
+
+### Resumen
+
+En esta actualización nos centramos en los procesos de Almacén, su recuperación y la impresión de partes, junto con mejoras de visibilidad en la interfaz.
+
+- **Almacén:** envío a SAT interno validado, para una OT o un lote, con selección de laboratorio y texto independiente por equipo. La OT de taller generada queda vinculada y guardada en MD para consultarla y copiarla.
+- **Almacén · Recuperación:** un único «Revisar y reintentar» comprueba el resultado real y continúa los pasos seguros con los datos originales, sin repetir las OTs ya completadas.
+- **Técnico y Almacén · Partes:** imprimir y guardar PDF localizan el parte aunque esté en otra página del selector de informes. Se mantienen las dos copias de Boixeres.
+- **Todos los roles · Interfaz:** selección de filas más visible en los temas claros y barras de progreso con mayor contraste y texto legible sobre el relleno. Los resultados completos se pueden abrir, seleccionar y copiar.
+
+### Impresión y PDF · Técnico y Almacén
+
+- «Parte de reparación» se localiza por nombre en toda la lista de informes, sin depender
+  de la fila o página asignada a cada rol. Corrige su apertura desde la segunda página de Almacén.
+- Comprueba la OT y el trabajo activo durante la búsqueda; espera la respuesta de cada cambio
+  de página y se detiene ante coincidencias ambiguas o una lista que haya cambiado.
+- La misma selección se aplica a imprimir, guardar PDF y cada una de las dos copias de Boixeres.
+
+### Contraste de la interfaz
+
+- Selección de filas más visible, especialmente en los temas claros, con colores propios
+  independientes de los fondos de controles y de los estados.
+- Progreso con relleno contrastado y texto legible sobre la parte llena y vacía, también
+  en SynthWave y en los procesos de Técnico y Almacén.
+
+### Almacén · SAT interno
+
+- Recorrido de SAT interno validado en Maximo: selección del laboratorio, detalles por OT,
+  confirmación de la nueva OT de taller y verificación del estado ISSUE y del historial.
+- Disponible para una OT o un lote, con destino explícito y detalles independientes por equipo.
+- La OT de taller generada se devuelve en el resultado y se conserva en el historial y en la
+  recuperación, vinculada a la OT original. Una comprobación posterior no repite el envío.
+- Recuperación de Almacén desde un único «Revisar y reintentar», en la ventana y en el historial.
+  Muestra el paso y motivo del fallo; comprueba Maximo y retoma solo los pasos cuya confirmación
+  final no pudo enviarse. Conserva los datos originales y excluye las OTs ya completadas del lote.
+- Resultados completos seleccionables y copiables, con acceso directo para copiar la OT SAT.
+  Los vínculos a OTs de taller se guardan en la base local y se muestran con un icono de enlace
+  propio en Seguimiento, distinto de la información ampliada de Maximo.
+
 ## 1.5.0 — Navegación, operaciones pendientes y partes de reparación
 
 ### Resumen

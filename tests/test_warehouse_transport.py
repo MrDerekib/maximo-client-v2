@@ -14,6 +14,8 @@ from config import AppConfig
 
 def single_pass(*args, **kwargs):
     """Existing transport assertions inspect only execution; recovery has its own suite."""
+    if len(args) > 1 and args[1] == 'receive_sat_internal':
+        kwargs.setdefault('sat_laboratory', 'LAB-ARA')
     return run_live(*args, auto_recheck=False, **kwargs)
 
 
@@ -36,6 +38,7 @@ class TransportTests(TestCase):
         s.identity.return_value = {'Activo': '123', 'Nº de serie': 'ABC', 'Planta': 'LAB-BAD'}
         s.choice.return_value = {'id': 'dynamic', 'checked': True}
         s.verify.side_effect = lambda ot, state, identity: state
+        s.sat_details.return_value = {'sat_laboratory':'LAB-ARA','generated_sat_ot':'900001'}
         return s
 
     def test_caption_rejects_missing_ambiguous_and_disabled(self):
@@ -76,6 +79,46 @@ class TransportTests(TestCase):
         s.history_count.side_effect = [2, 2]
         r = single_pass([WarehouseItem('1')], 'receive_sat_external', session_factory=lambda:s)
         self.assertEqual(r[0].status, 'uncertain')
+        s.accept_button.return_value.click.assert_called_once()
+
+    def test_internal_sat_requires_destination_before_opening_browser(self):
+        factory = Mock()
+        with self.assertRaisesRegex(ValueError, 'laboratorio'):
+            run_live([WarehouseItem('1')], 'receive_sat_internal', session_factory=factory)
+        factory.assert_not_called()
+
+    def test_internal_sat_returns_independent_generated_orders_for_batch(self):
+        s = self.session()
+        s.history_count.side_effect = [0, 1, 2, 3]
+        s.sat_details.side_effect = [
+            {'sat_laboratory':'LAB-ARA','generated_sat_ot':'900001'},
+            {'sat_laboratory':'LAB-ARA','generated_sat_ot':'900002'},
+        ]
+        store = RecoveryStore(self.folder/'batch')
+        results = single_pass([WarehouseItem('1'), WarehouseItem('2')], 'receive_sat_internal',
+                              details={'1':'Primera reparación','2':'Segundo envío'},
+                              recovery_store=store, session_factory=lambda:s)
+        self.assertEqual([r.status for r in results], ['success', 'success'])
+        self.assertEqual([r.generated_sat_ot for r in results], ['900001','900002'])
+        self.assertEqual([store.get(ot)['generated_sat_ot'] for ot in ('1','2')], ['900001','900002'])
+        for call, text in zip(s.sat_details.call_args_list, ('Primera reparación','Segundo envío')):
+            self.assertEqual(call.args[1], text)
+            self.assertEqual(call.kwargs['laboratory'], 'LAB-ARA')
+        self.assertEqual(s.accept_button.return_value.click.call_count, 2)
+
+    def test_generated_order_survives_lost_acknowledgement(self):
+        s = self.session()
+        s.history_count.return_value = 0
+        store = RecoveryStore(self.folder/'lost-ack')
+        def details(*args, on_created, **kwargs):
+            on_created({'sat_laboratory':'LAB-ARA','generated_sat_ot':'900003'})
+            self.assertEqual(store.get('1')['generated_sat_ot'], '900003')
+            raise TimeoutError('Acknowledgement response lost')
+        s.sat_details.side_effect = details
+        result, = single_pass([WarehouseItem('1')], 'receive_sat_internal',
+                              recovery_store=store, session_factory=lambda:s)
+        self.assertEqual(result.status,'uncertain')
+        self.assertEqual(result.generated_sat_ot,'900003')
         s.accept_button.return_value.click.assert_called_once()
 
     def test_sat_details_failure_never_repeats_first_confirmation(self):

@@ -1,0 +1,41 @@
+<!doctype html><html lang="es"><meta charset="utf-8"><title>Offline SAT interno fixture</title>
+<body><div id="dialogs"></div><script>
+// Anonymized native structure: variable ids, hidden first cell and paginated lookup.
+var laboratory='',details='',submissions=0,acknowledgements=0,responses=0,page=0;
+let status='WAPPR',message='BMXZZ7123I - Se ha generado la OT 900001 para el Taller.';
+let labs=[['LAB-ARA','Aranjuez'],['LAB-BAD','Badalona'],['LAB-BIL','Bilbao'],
+ ['LAB-JAE','Jaen'],['LAB-MMAD','Metro Madrid'],['LAB-RMAD','Renfe Madrid'],['LAB-VLC','Valencia']];
+const size=3;
+function form(){
+ document.getElementById('dialogs').innerHTML=`<div id="ENVIAR_SAT-dialog_inner" role="dialog">
+ <div>SAT Interno</div><label id="dynamic-lab-label">Laboratorio reparación:</label>
+ <input id="dynamic-lab" type="text" aria-labelledby="dynamic-lab-label" li="dynamic-lookup" value="${laboratory}" readonly>
+ <button id="dynamic-lookup" onclick="lookup()">Lupa</button>
+ <iframe id="editor"></iframe><button onclick="send()">OK</button><button>Cancel</button></div>`;
+ const frame=document.getElementById('editor');
+ frame.srcdoc='<body id="dijitEditorBody" contenteditable="true" oninput="parent.responses++" onblur="parent.responses++">'+details+'</body>';
+}
+function lookup(){
+ document.getElementById('lookup_VALUELIST-dialog_inner')?.remove();
+ const start=page*size,end=Math.min(start+size,labs.length);
+ const el=document.createElement('div');el.id='lookup_VALUELIST-dialog_inner';el.role='dialog';
+ el.innerHTML=`<div>Seleccionar valor</div><span>${start+1} - ${end} de ${labs.length}</span><table>`+
+ labs.slice(start,end).map(([code,description],i)=>`<tr class="tablerow"><td hidden></td>
+ <td><span id="dynamic_tdrow_[C:0]_ttxt-lb[R:${i}]" onclick="choose('${code}')">${code}</span></td>
+ <td><span id="dynamic_tdrow_[C:1]_ttxt-lb[R:${i}]">${description}</span></td></tr>`).join('')+
+ `</table><a href="#" title="Página anterior" onclick="page--;lookup();return false">Anterior</a>
+ <a href="#" title="Página siguiente" onclick="page++;lookup();return false">Siguiente</a>`;
+ document.getElementById('dialogs').append(el);
+}
+function choose(code){laboratory=code;document.getElementById('dynamic-lab').value=code;
+ document.getElementById('lookup_VALUELIST-dialog_inner').remove();responses++;}
+function send(){
+ if(!laboratory)throw Error('Missing laboratory');
+ details=document.getElementById('editor').contentDocument.body.innerText;
+ submissions++;status='ISSUE';
+ document.getElementById('dialogs').innerHTML=`<div role="dialog" id="msgbox-dialog_inner">
+ <div>Mensaje del sistema</div><p>${message}</p><button onclick="ack()">Aceptar</button></div>`;
+}
+function ack(){acknowledgements++;document.getElementById('dialogs').innerHTML='';}
+form();
+</script></body></html>

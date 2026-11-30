@@ -96,6 +96,12 @@ function chromeHarness() {
     downloads: { async download(options) { downloads.push(options); return 1; } },
     scripting: { async executeScript(options) {
       executions.push(options);
+      if (options.func.name === "reportSelectorStep") {
+        return [{ result: options.args[0].operation === "read"
+          ? { ok: true, page: { start: 1, end: 2, total: 2 }, signature: "report-page",
+              matches: 1, next: false, previous: false }
+          : { clicked: true } }];
+      }
       return [{ result: { clicked: true, filled: true, buttonId: "mx654-pb", submitted: true,
         updated: true, maximoChanged: true } }];
     } },
@@ -143,9 +149,11 @@ test("Maximo's report menu is clicked in the page's JavaScript world", async () 
   assert.equal(executions[0].world, "MAIN");
   assert.equal(executions[0].target.tabId, 1);
   await handleMessage({ type: "CLICK_REPAIR_REPORT", jobId: started.jobId }, source);
-  assert.equal(executions.length, 2);
+  assert.equal(executions.length, 3);
   assert.equal(executions[1].world, "MAIN");
   assert.equal(executions[1].target.tabId, 1);
+  assert.equal(executions[1].args[0].operation,"read");
+  assert.equal(executions[2].args[0].operation,"select");
   await assert.rejects(
     handleMessage({ type: "CLICK_REPORT_MENU", jobId: started.jobId }, { tab: { id: 9 } }),
     /no pertenece/
@@ -170,6 +178,8 @@ test("the repair report click targets Maximo's report-row label", async () => {
     scrollIntoView: () => {},
     focus: () => {},
     dispatchEvent: event => events.push(event.type),
+    getAttribute: () => null,
+    closest: () => null,
     click: () => clicked.push("Parte de reparación")
   };
   const previousDocument = global.document;
@@ -177,18 +187,44 @@ test("the repair report click targets Maximo's report-row label", async () => {
   const previousPointerEvent = global.PointerEvent;
   global.MouseEvent = class { constructor(type) { this.type = type; } };
   global.PointerEvent = class { constructor(type) { this.type = type; } };
-  global.document = { getElementById: () => ({
-    getClientRects: () => [1],
-    querySelectorAll: () => [label]
-  }) };
+  const row={getClientRects:()=>[1],querySelectorAll:()=>[label]};
+  const dialog={getClientRects:()=>[1],innerText:"1 - 1 de 1\nParte de reparación",
+    querySelectorAll:selector=>selector==="tr.tablerow"?[row]:[]};
+  global.document = { querySelectorAll:()=>[], getElementById:id=>
+    id==="mx45-tb"?{value:"4228010"}:id==="reportFilesWO_TR-dialog_inner"?dialog:null };
   try {
-    assert.deepEqual(executions[0].func(), { clicked: true, targetId: label.id });
+    const read=executions[0].func({ot:"4228010"});
+    assert.deepEqual(executions[0].func({ot:"4228010",operation:"select",expectedSignature:read.signature}),
+      { clicked: true, targetId: label.id });
     assert.deepEqual(clicked, ["Parte de reparación"]);
     assert.deepEqual(events, ["pointerdown", "mousedown", "pointerup", "mouseup"]);
   } finally {
     global.document = previousDocument;
     global.MouseEvent = previousMouseEvent;
     global.PointerEvent = previousPointerEvent;
+  }
+});
+
+test("HTML printing and PDF saving both search technician and warehouse report catalogues", async () => {
+  for (const outputFormat of ['html','pdf']) for (const warehouse of [false,true]) {
+    const h=chromeHarness();const source={tab:{id:1}};
+    const {jobId}=await h.handleMessage({type:'START',ot:'4228010',outputFormat},source);
+    let page=0,selected=0;
+    chrome.scripting.executeScript=async options=>{
+      assert.equal(options.world,'MAIN');
+      assert.equal(options.args[0].ot,'4228010');
+      const operation=options.args[0].operation;
+      if(operation==='read')return [{result:{ok:true,
+        page:{start:page+1,end:page+1,total:warehouse?2:1},signature:String(page),
+        matches:!warehouse||page===1?1:0,next:warehouse&&page===0,previous:page===1}}];
+      if(operation==='next'){page++;return [{result:{clicked:true}}];}
+      if(operation==='select'){selected++;return [{result:{clicked:true}}];}
+      throw Error('Unexpected operation '+operation);
+    };
+    const result=await h.handleMessage({type:'CLICK_REPAIR_REPORT',jobId},source);
+    assert.equal(result.pagesChecked,warehouse?2:1);
+    assert.equal(selected,1);
+    assert.equal(h.session.get(h.JOB_KEY).outputFormat,outputFormat);
   }
 });
 

@@ -17,7 +17,7 @@ import maximo_client as client
 from warehouse import ACTIONS, FINAL_STATES, WarehouseResult, freeze_items, serials_match
 from workorder_start import WorkorderStarter, normalized
 from warehouse_diagnostics import sanitize, log_exception
-from warehouse_recovery import RecoveryStore, recovery_item, PendingOperationError, preparation_retry_allowed
+from warehouse_recovery import RecoveryStore, recovery_item, PendingOperationError, preparation_retry_allowed, warehouse_retry_allowed
 
 REPAIR_HISTORY = {'technician_discard':'Desechar equipo','technician_close':'Cerrar OT'}
 SAT_ACTIONS = {'technician_sat_external': 'SAT Externo', 'receive_sat_external': 'SAT Externo', 'receive_sat_internal': 'SAT Interno'}
@@ -137,7 +137,14 @@ class WarehouseSession:
     def external_sat_details(self, text, initial_state, identity, before_accept):
         return self.sat_details('receive_sat_external', text, initial_state, identity, before_accept)
 
-    def sat_details(self, action, text, initial_state, identity, before_accept):
+    def sat_details(self, action, text, initial_state, identity, before_accept, *, laboratory='', on_created=None):
+        if action == 'receive_sat_internal':
+            from warehouse_sat_internal import InternalSatFlow
+            flow = InternalSatFlow(self)
+            flow.select_laboratory(laboratory, initial_state, identity)
+            self.rich_details('SAT Interno', text, initial_state, identity, before_accept,
+                              expected_id='ENVIAR_SAT-dialog_inner')
+            return flow.confirm_creation(on_created or (lambda evidence: None))
         return self.rich_details(SAT_ACTIONS[action],text,initial_state,identity,before_accept,
             expected_id='ENVIAR_SAT_EXT-dialog_inner' if action=='technician_sat_external' else None)
 
@@ -182,7 +189,7 @@ class WarehouseSession:
         buttons = [b for b in dialogs[0].find_elements(By.TAG_NAME, 'button')
                    if b.is_displayed() and b.is_enabled() and normalized(b.text) == 'ok']
         if len(buttons) != 1:
-            raise RuntimeError('No se encontró un único OK de SAT externo.')
+            raise RuntimeError('No se encontró un único OK del formulario SAT.')
         def ready(_):
             self.reader.idle()
             current = self.reader.dialogs()
@@ -321,6 +328,9 @@ def _recover_one(record, store, session_factory, journal, stop, attempts=2):
         if not current or current['operation_id'] != record['operation_id']:
             return replace(result, detail='El registro pendiente ha cambiado o ya se resolvió. Vuelve a abrir la revisión.')
         record = current
+        result = replace(result, generated_sat_ot=record.get('generated_sat_ot', ''),
+                         sat_laboratory=record.get('sat_laboratory', ''),
+                         step=record.get('last_step') or result.step)
     except Exception as exc:
         return replace(result, detail='No se pudo comprobar el registro pendiente: '+sanitize(str(exc))[:400])
     if preparation_retry_allowed(record):
@@ -360,6 +370,10 @@ def _recover_one(record, store, session_factory, journal, stop, attempts=2):
                 journal({'event':'recheck_history','ot':item.ot,'action':action,'before':before,'after':after})
                 if after <= before:
                     raise RuntimeError('No hay una nueva entrada de la acción SAT solicitada.')
+            if (action == 'receive_sat_internal' and record.get('sat_laboratory')
+                    and not record.get('generated_sat_ot')):
+                raise RuntimeError('El envío figura en Maximo, pero no se pudo capturar la OT de taller generada. '
+                                   'Revisa la OT de SAT interno en Maximo; no se repetirá el envío.')
             if action in REPAIR_HISTORY:
                 from technician_repair import verify_saved_repair
                 verify_saved_repair(session,record['reviewed_request'])
@@ -395,14 +409,82 @@ def reverify_pending(records, *, recovery_store=None, stop=None, progress=None, 
     return tuple(results)
 
 
+@scheduled('Revisar y reintentar Almacén', HIGH)
+def retry_warehouse(items, action, *, records=(), previous_results=(), details=None, sat_laboratory='',
+                    recovery_store=None, stop=None, progress=None, journal=None, session_factory=WarehouseSession):
+    """Explicit user recovery. Automatic rechecks must continue using read-only recovery."""
+    if action not in ('receive','dispatch','receive_sat_internal','receive_sat_external'):
+        raise ValueError('La recuperación guiada corresponde a procesos de Almacén.')
+    items=freeze_items(items)
+    store=recovery_store or default_recovery_store()
+    stop=stop or Event();progress=progress or (lambda index,result:None)
+    journal=journal or (lambda event:logging.info('Recuperación Almacén: %s',json.dumps(sanitize(event),ensure_ascii=False)))
+    previous={r.item.ot:r for r in previous_results}
+    expected={}
+    for record in records:
+        ot=record['item']['ot']
+        if ot in expected or ot not in {item.ot for item in items} or record['action']!=action:
+            raise ValueError('Los intentos pendientes no corresponden a este lote y acción.')
+        expected[ot]=record
+    results=[]
+    for index,item in enumerate(items):
+        old=previous.get(item.ot)
+        if old and old.status in ('success','already_done') and old.local_status_saved is not False:
+            results.append(old)
+            continue  # No native action or second local save for already completed batch rows.
+        result=WarehouseResult(item,status='uncertain',step='Revisar y reintentar')
+        try:
+            if stop.is_set():
+                result=replace(old or result,status='stopped',detail='Sin procesar: recuperación detenida.')
+            else:
+                record=store.get(item.ot)
+                supplied=expected.get(item.ot)
+                if supplied and (not record or record['operation_id']!=supplied['operation_id']):
+                    raise RuntimeError('El intento pendiente cambió o ya se resolvió. Actualiza el historial antes de continuar.')
+                if record and (not supplied or record['action']!=action or recovery_item(record)!=item):
+                    raise RuntimeError('Hay un intento distinto al revisado. No se enviará otra acción.')
+                if record is None and old and (old.operation_id or old.local_status_saved is False):
+                    raise RuntimeError('No se encuentra la evidencia del intento anterior; no se repetirá la operación.')
+                def report(_index,value):
+                    progress(index,value)
+                if record:
+                    progress(index,replace(result,status='running',step='Comprobar estado e historial en Maximo',
+                                           operation_id=record['operation_id']))
+                    result=_recover_one(record,store,session_factory,journal,stop,attempts=1)
+                    if result.status not in ('success','already_done') and not stop.is_set():
+                        current=store.get(item.ot)
+                        if (current and current['operation_id']==record['operation_id']
+                                and warehouse_retry_allowed(current)):
+                            request=current['reviewed_request']
+                            journal({'event':'warehouse_resume_reviewed','ot':item.ot,'action':action,
+                                     'operation_id':record['operation_id'],'previous_step':current.get('last_step',''),
+                                     'final_confirmation_replayed':False})
+                            result,=run_live([item],action,details={item.ot:request['details']},
+                                sat_laboratory=request['sat_laboratory'],warehouse_retries={item.ot:record['operation_id']},
+                                stop=stop,progress=report,journal=journal,recovery_store=store,session_factory=session_factory)
+                else:
+                    # A failed read / unprocessed batch row has no submitted operation to resume.
+                    result,=run_live([item],action,details=details,sat_laboratory=sat_laboratory,
+                        stop=stop,progress=report,journal=journal,recovery_store=store,session_factory=session_factory)
+        except Exception as exc:
+            result=replace(result,detail=sanitize(str(exc)).split('Stacktrace:')[0][:600])
+        results.append(result)
+        progress(index,result)
+    return tuple(results)
+
+
 @scheduled('Operaciones de almacén', HIGH)
-def run_live(items, action, *, stop=None, progress=None, journal=None, details=None,
-             session_factory=WarehouseSession, recovery_store=None, auto_recheck=True, technician_plans=None, technician_retries=None):
+def run_live(items, action, *, stop=None, progress=None, journal=None, details=None, sat_laboratory='',
+             session_factory=WarehouseSession, recovery_store=None, auto_recheck=True, technician_plans=None, technician_retries=None,
+             warehouse_retries=None):
     """Retry reads before routing; after any possible effect, only query the result."""
     if action in REPAIR_HISTORY:
         raise ValueError('Esta reparación requiere su formulario y el flujo de revisión específico.')
     if action not in FINAL_STATES:
         raise ValueError('Esta acción todavía no está validada para ejecución real.')
+    if action == 'receive_sat_internal':
+        from warehouse_sat_internal import validate_laboratory
+        sat_laboratory = validate_laboratory(sat_laboratory)
     items=freeze_items(items);store=recovery_store or default_recovery_store()
     plans = {}
     if action == 'technician_sat_external':
@@ -419,6 +501,10 @@ def run_live(items, action, *, stop=None, progress=None, journal=None, details=N
     if retry_ids and (action != 'technician_sat_external' or not set(retry_ids).issubset(plans)):
         raise ValueError('El reintento no corresponde a las OTs revisadas.')
     details={str(ot):str(text).strip() for ot,text in (details or {}).items()}
+    warehouse_retry_ids = dict(warehouse_retries or {})
+    if warehouse_retry_ids and (ACTIONS[action].role != 'warehouse'
+            or not set(warehouse_retry_ids).issubset({item.ot for item in items})):
+        raise ValueError('La recuperación no corresponde a las OTs de Almacén revisadas.')
     stop,progress=stop or Event(),progress or (lambda i,r:None)
     journal=journal or (lambda e:logging.info('Almacén: %s',json.dumps(e,ensure_ascii=False)))
     results=[]; session=None
@@ -443,16 +529,30 @@ def run_live(items, action, *, stop=None, progress=None, journal=None, details=N
                     if stop.is_set():
                         result=replace(result,status='stopped',detail='Detenida antes de comenzar.');break
                     existing=store.get(item.ot)
-                    retrying = bool(existing and retry_ids.get(item.ot)==existing['operation_id']
+                    warehouse_retry = bool(existing and warehouse_retry_ids.get(item.ot)==existing['operation_id']
+                                           and existing['action']==action and warehouse_retry_allowed(existing))
+                    request = {'kind':'warehouse-v1','action':action,'details':details.get(item.ot,''),
+                               'sat_laboratory':sat_laboratory if action=='receive_sat_internal' else ''}
+                    if warehouse_retry_ids.get(item.ot) and not warehouse_retry:
+                        raise RuntimeError('El intento de Almacén cambió o su confirmación final ya pudo enviarse; solo se puede comprobar el resultado.')
+                    if warehouse_retry and existing['reviewed_request'] != request:
+                        raise RuntimeError('Los datos del envío cambiaron. La recuperación debe usar el texto y laboratorio originales.')
+                    retrying = warehouse_retry or bool(existing and retry_ids.get(item.ot)==existing['operation_id']
                                     and preparation_retry_allowed(existing))
                     if retry_ids.get(item.ot) and not retrying:
                         raise RuntimeError('La preparación pendiente cambió o ya se intentó Enrutar; vuelve a abrir su revisión.')
                     if existing and not retrying:
                         result=replace(result,status='uncertain',step='Operación anterior pendiente',
-                            detail='Esta OT tiene una operación pendiente. Usa Reverificar; no se enviará otra acción.')
+                            detail='Esta OT tiene una operación pendiente. Usa '+
+                            ('Revisar y reintentar' if ACTIONS[action].role=='warehouse' else 'Reverificar')+
+                            '; no se enviará otra acción ahora.')
                         journal({'event':'duplicate_blocked','ot':item.ot,'action':action,
                                  'pending_action':existing['action'],'operation_id':existing['operation_id']})
                         break
+                    if warehouse_retry:
+                        record=existing
+                        result=replace(result,operation_id=record['operation_id'],
+                                       sat_laboratory=record.get('sat_laboratory',''))
                     step('Abrir ficha',0)
                     if session is None:session=session_factory()
                     actual=session.open(item.ot)
@@ -464,7 +564,8 @@ def run_live(items, action, *, stop=None, progress=None, journal=None, details=N
                     if actual==FINAL_STATES[action] and action not in SAT_ACTIONS:
                         final=session.verify(item.ot,FINAL_STATES[action],identity)
                         if final != FINAL_STATES[action]:raise RuntimeError('No se confirmó el estado final.')
-                        record=store.begin(item,action,identity,actual,verified_status=final)
+                        record=(store.update(existing,'verified',verified_status=final) if warehouse_retry
+                                else store.begin(item,action,identity,actual,verified_status=final))
                         result=replace(result,status='already_done',step='Ya estaba completada',completed_steps=5,
                             verified_status=final,operation_id=record['operation_id'],
                             detail=f'La OT ya estaba en {final}; no se ha enviado ninguna acción.')
@@ -475,6 +576,8 @@ def run_live(items, action, *, stop=None, progress=None, journal=None, details=N
                     prior=session.history_count(ACTIONS[action].native_label) if action in SAT_ACTIONS and action != 'technician_sat_external' else None
                     if action in SAT_ACTIONS and action != 'technician_sat_external' and (type(prior) is not int or prior<0):
                         raise RuntimeError('No se pudo leer el historial previo de SAT.')
+                    if warehouse_retry and action in SAT_ACTIONS and prior != existing['history_before']:
+                        raise RuntimeError('El historial SAT cambió desde el intento anterior. No se repetirá el envío; revisa el resultado en Maximo.')
                     journal({'ot':item.ot,'action':action,'initial_state':actual,'identity':identity,'history_before':prior})
                     session.check(actual,identity);session.reader.reject_dialogs()
                     if action == 'technician_sat_external':
@@ -511,7 +614,15 @@ def run_live(items, action, *, stop=None, progress=None, journal=None, details=N
                                  'operation_id':record['operation_id']})
                         record=store.update(record,'route_attempted',route_attempted=True)
                     else:
-                        record=store.begin(item,action,identity,actual,prior)
+                        record=(store.resume_warehouse(existing,request) if warehouse_retry
+                                else store.begin(item,action,identity,actual,prior,reviewed_request=request))
+                        if warehouse_retry:
+                            journal({'event':'warehouse_resumed','ot':item.ot,'action':action,
+                                     'operation_id':record['operation_id'],'retry_count':record['retry_count'],
+                                     'previous_phase':existing['phase'],'final_confirmation_replayed':False})
+                        if action == 'receive_sat_internal':
+                            record=store.update(record,record['phase'],sat_laboratory=sat_laboratory)
+                            result=replace(result,sat_laboratory=sat_laboratory)
                     step('Seleccionar acción',2)
                     result=replace(result,operation_id=record['operation_id'])
                     journal({'event':'route_attempt','ot':item.ot,'action':action,'operation_id':record['operation_id']})
@@ -536,7 +647,23 @@ def run_live(items, action, *, stop=None, progress=None, journal=None, details=N
                             nonlocal record
                             record=store.update(record,'details_attempted',details_attempted=True)
                             journal({'ot':item.ot,'action':action,'details_confirmation':'sending_once','operation_id':record['operation_id']})
-                        session.sat_details(action,details.get(item.ot,''),actual,identity,mark_details)
+                        if action == 'receive_sat_internal':
+                            def created(evidence):
+                                nonlocal record, result
+                                child = evidence.get('generated_sat_ot', '')
+                                if (not isinstance(child, str) or not re.fullmatch(r'\d+', child)
+                                        or child == item.ot or evidence.get('sat_laboratory') != sat_laboratory):
+                                    raise RuntimeError('La confirmación SAT no identifica la nueva OT y el laboratorio solicitados.')
+                                record=store.update(record,record['phase'],**evidence)
+                                result=replace(result,generated_sat_ot=child,sat_laboratory=sat_laboratory)
+                                journal({'event':'internal_sat_created','ot':item.ot,'action':action,
+                                         'operation_id':record['operation_id'],**evidence})
+                            evidence=session.sat_details(action,details.get(item.ot,''),actual,identity,
+                                mark_details,laboratory=sat_laboratory,on_created=created)
+                            if not result.generated_sat_ot:
+                                created(evidence)
+                        else:
+                            session.sat_details(action,details.get(item.ot,''),actual,identity,mark_details)
                     step('Verificar resultado',4)
                     session.reader.wait(lambda d:session.reader.value('Estado')!=actual or not session.reader.dialogs(),
                                         'respuesta de almacén')
@@ -549,7 +676,9 @@ def run_live(items, action, *, stop=None, progress=None, journal=None, details=N
                     record=store.update(record,'verified',verified_status=final)
                     journal({'event':'final_state_verified','ot':item.ot,'action':action,'actual_state':final,'operation_id':record['operation_id']})
                     result=replace(result,status='success',step='Operación verificada',completed_steps=5,
-                        verified_status=final,operation_id=record['operation_id'],detail=f'Estado real: {actual} → {final}.')
+                        verified_status=final,operation_id=record['operation_id'],detail=f'Estado real: {actual} → {final}.' +
+                        (f' SAT interno {result.sat_laboratory}: OT generada {result.generated_sat_ot}.'
+                         if result.generated_sat_ot else ''))
                     break
                 except Exception as exc:
                     try:context=session.diagnostic_context() if session is not None else None
@@ -566,7 +695,7 @@ def run_live(items, action, *, stop=None, progress=None, journal=None, details=N
                     if record is not None:
                         try:
                             record=store.update(record,record['phase'],
-                                last_error=message.split('Stacktrace:')[0][:600])
+                                last_error=message.split('Stacktrace:')[0][:600],last_step=result.step)
                         except Exception:
                             logging.exception('No se pudo conservar el error original de la OT %s',item.ot)
                     incomplete = preparation_retry_allowed(record)

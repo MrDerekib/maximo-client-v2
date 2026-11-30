@@ -81,6 +81,8 @@ class WarehouseResult:
     verified_status: str = ''
     operation_id: str = ''
     local_status_saved: bool | None = None
+    generated_sat_ot: str = ''
+    sat_laboratory: str = ''
 
 
 def freeze_items(items):

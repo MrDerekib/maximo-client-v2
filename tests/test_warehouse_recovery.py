@@ -48,10 +48,14 @@ class FakeServer:
         def verified(ot,state,expected_identity):
             if self.states[ot]!=state or identity()!=expected_identity:raise RuntimeError('Verification mismatch')
             return state
-        def details(action,text,initial,expected_identity,before_accept):
+        def details(action,text,initial,expected_identity,before_accept,**kwargs):
             before_accept();ot=current['ot'];self.details_sent[ot]+=1
             self.history[ot]+=1;self.states[ot]='ISSUE'
+            evidence={'sat_laboratory':kwargs.get('laboratory',''),'generated_sat_ot':'90000'+ot}
+            if action == 'receive_sat_internal':
+                kwargs['on_created'](evidence)
             if ot in self.lost_details:raise TimeoutError('Lost after SAT details OK')
+            return evidence
         session.open.side_effect=opened;session.identity.side_effect=identity
         session.driver.find_element.side_effect=element
         session.choice.return_value={'id':'option','checked':True}
@@ -68,6 +72,8 @@ class RecoveryTests(TestCase):
         self.store=RecoveryStore(self.folder)
 
     def run_batch(self,server,items=None,**kwargs):
+        if server.action == 'receive_sat_internal':
+            kwargs.setdefault('sat_laboratory','LAB-ARA')
         return run_live(items or [WarehouseItem(ot,serial='SERIAL-'+ot) for ot in server.states],server.action,
                         session_factory=server.session,recovery_store=self.store,**kwargs)
 
@@ -204,7 +210,7 @@ class RecoveryTests(TestCase):
         result=self.run_batch(server,details={'1':'PRIVATE NOTE'})[0]
         self.assertEqual(result.status,'success');self.assertEqual(server.sent['1'],1)
         self.assertEqual(server.details_sent['1'],1)
-        self.assertNotIn('PRIVATE NOTE',next(self.store.folder.glob('*.json')).read_text(encoding='utf-8'))
+        self.assertEqual(self.store.get('1')['reviewed_request']['details'],'PRIVATE NOTE')
         server.sessions[-1].sat_details.assert_not_called()
 
     def test_sat_lost_before_details_does_not_complete_them_during_recheck(self):
@@ -212,6 +218,31 @@ class RecoveryTests(TestCase):
         result=self.run_batch(server)[0]
         self.assertEqual(result.status,'uncertain');self.assertFalse(server.details_sent)
         self.assertEqual(server.sent['1'],1);self.assertFalse(self.store.get('1')['details_attempted'])
+
+    def test_internal_sat_recheck_returns_generated_order_without_resending(self):
+        server=FakeServer(action='receive_sat_internal',states={'1':'WAPPR','2':'WAPPR'})
+        server.lost_details.add('1')
+        results=self.run_batch(server,details={'1':'Primero','2':'Segundo'})
+        self.assertEqual([r.status for r in results],['success','success'])
+        self.assertEqual([r.generated_sat_ot for r in results],['900001','900002'])
+        self.assertEqual([r.sat_laboratory for r in results],['LAB-ARA','LAB-ARA'])
+        self.assertEqual(dict(server.sent),{'1':1,'2':1})
+        self.assertEqual(dict(server.details_sent),{'1':1,'2':1})
+        self.assertEqual(self.store.get('1')['generated_sat_ot'],'900001')
+        server.sessions[-1].sat_details.assert_not_called()
+
+    def test_internal_sat_does_not_claim_creation_when_generated_order_response_was_lost(self):
+        server=FakeServer(action='receive_sat_internal',states={'1':'WAPPR'})
+        server.lost_sat.add('1')
+        self.run_batch(server,auto_recheck=False)
+        # Simulate a server-side effect whose creation confirmation never reached MD.
+        server.states['1']='ISSUE';server.history['1']=1
+        result,=reverify_pending(self.store.pending(),recovery_store=self.store,session_factory=server.session)
+        self.assertEqual(result.status,'uncertain')
+        self.assertEqual(result.generated_sat_ot,'')
+        self.assertIn('OT de taller generada',result.detail)
+        self.assertEqual(server.sent['1'],1)
+        server.sessions[-1].sat_details.assert_not_called()
 
     def test_sat_issue_without_new_history_is_not_enough(self):
         server=FakeServer(action='receive_sat_external',states={'1':'WAPPR'});server.lost_sat.add('1')
@@ -319,7 +350,7 @@ class RecoveryTests(TestCase):
         try:
             self.assertIsNone(dialog._worker);self.assertFalse(dialog._has_started)
             with patch.object(dialog,'_launch_worker') as launch, patch('warehouse_ui.QMessageBox.question') as question:
-                dialog.start_operation()
+                dialog.start_reverification()
             question.assert_not_called()
             self.assertEqual(launch.call_args.args[0][0]['item']['ot'],'1')
         finally:
