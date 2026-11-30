@@ -1,0 +1,34 @@
+<!doctype html><html lang="es"><meta charset="utf-8"><title>Offline report selector</title>
+<label for="mx45-tb">Orden de trabajo:</label><input id="mx45-tb" value="9000100">
+<div role="dialog" id="reportFilesWO_TR-dialog_inner"></div><div id="request"></div>
+<script>
+var pages=[],page=0,reportClicks=0,turns=0,selected='',delay=30;
+function reset(kind,initial=0){
+ pages=kind==='technician'?[['Parte de instalación','Parte de reparación']]:
+ [['Actividad del laboratorio','Detalle órdenes','Informe Boixeres','Listado preventivos','Parte de instalación'],
+ ['Parte de reparación','Work Order Details']];
+ if(kind==='duplicate')pages[0][0]='Parte de reparación';
+ if(kind==='missing')pages[1][0]='Otro informe';
+ page=initial;reportClicks=0;turns=0;selected='';
+ document.getElementById('request').innerHTML='';render();
+}
+function render(){
+ const offset=pages.slice(0,page).reduce((sum,items)=>sum+items.length,0);
+ const total=pages.reduce((sum,items)=>sum+items.length,0);
+ document.getElementById('reportFilesWO_TR-dialog_inner').innerHTML=`
+ <div>Informes y programaciones</div><span>${offset+1} - ${offset+pages[page].length} de ${total}</span>
+ <table>`+pages[page].map((name,index)=>`<tr class="tablerow"><td hidden></td><td>
+ <span tabindex="0" id="variable_tdrow_[C:0]_ttxt-lb[R:${offset+index}]" onclick="choose(this)">${name}</span>
+ </td></tr>`).join('')+`</table>
+ <a href="#" title="${page?'Página anterior [CTRL+flecha izquierda]':''}" onclick="turn(-1);return false">
+ <img src="data:,previous_${page?'on':'off'}.gif"></a>
+ <a href="#" title="${page<pages.length-1?'Página siguiente [CTRL+flecha derecha]':''}" onclick="turn(1);return false">
+ <img src="data:,next_${page<pages.length-1?'on':'off'}.gif"></a>`;
+}
+function turn(amount){turns++;setTimeout(()=>{page+=amount;render();},delay);}
+function choose(element){
+ reportClicks++;selected=element.textContent;
+ document.getElementById('request').innerHTML='<div role="dialog" id="request-dialog_inner">Página de solicitud<label>Work order number:</label><input></div>';
+}
+reset('warehouse');
+</script></html>

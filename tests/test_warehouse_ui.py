@@ -75,6 +75,7 @@ class WarehouseUiTests(TestCase):
         host.search_edit=Mock();host.search_edit.text.return_value=''
         host.search_field=Mock(return_value='OT');host.effective_advanced_filters=Mock(return_value={})
         host.filter_choices_cache={'tracking':[]};host._update_list_summary=Mock();host.refresh_table=Mock()
+        host._refresh_reconciliation_summary=Mock()
         try:
             untouched=host.table.item(1,2)
             with patch('ui_qt.fetch_data',return_value=[('DEMO-0','','','','','','SAT EXT','')]):
@@ -94,22 +95,74 @@ class WarehouseUiTests(TestCase):
 
     def test_sat_details_are_optional_per_ot_and_hidden_by_default(self):
         items = [WarehouseItem('1'), WarehouseItem('2')]
-        for action in ('receive_sat_external', 'receive_sat_internal'):
-            for enabled in (False, True):
-                dialog = WarehouseBatchDialog(items, action, Mock(), ask_sat_details=enabled)
-                try:
-                    self.assertEqual(set(dialog.details_inputs), {'1','2'} if enabled else set())
-                    if enabled:
-                        dialog.details_inputs['1'].setText('Detalle OT 1')
-                        self.assertEqual(dialog.details_inputs['2'].text(), '')
-                    self.assertFalse(dialog._has_started)
-                finally:
-                    dialog.deleteLater(); self.app.processEvents()
+        for action, enabled in (('receive_sat_external', False), ('receive_sat_external', True),
+                                ('receive_sat_internal', False), ('receive_sat_internal', True)):
+            dialog = WarehouseBatchDialog(items, action, Mock(), ask_sat_details=enabled)
+            try:
+                visible = enabled or action == 'receive_sat_internal'
+                self.assertEqual(set(dialog.details_inputs), {'1','2'} if visible else set())
+                if visible:
+                    dialog.details_inputs['1'].setText('Detalle OT 1')
+                    self.assertEqual(dialog.details_inputs['2'].text(), '')
+                    header = dialog.table.horizontalHeader()
+                    self.assertEqual(dialog.table.horizontalHeaderItem(5).text(),
+                                     'Información del resultado')
+                    self.assertEqual(dialog.table.horizontalHeaderItem(6).text(),
+                                     'Texto del envío SAT (opcional)')
+                    self.assertEqual(header.visualIndex(6), header.visualIndex(3) - 1)
+                    self.assertEqual(dialog.table.columnWidth(6), 280)
+                    self.assertIn('se envía a Maximo', dialog.details_inputs['1'].toolTip())
+                if action == 'receive_sat_internal':
+                    self.assertEqual(dialog.sat_laboratory_combo.currentData(), '')
+                    self.assertEqual(dialog.sat_laboratory_combo.count(), 8)
+                self.assertFalse(dialog._has_started)
+            finally:
+                dialog.deleteLater(); self.app.processEvents()
+
+    def test_recovery_does_not_require_internal_sat_laboratory(self):
+        dialog = WarehouseBatchDialog([WarehouseItem('1')], 'receive_sat_internal', Mock(),
+                                      recovery_only=True)
+        try:
+            self.assertIsNone(dialog.sat_laboratory_combo)
+            self.assertEqual(dialog.details_inputs, {})
+        finally:
+            dialog.deleteLater(); self.app.processEvents()
+
+    def test_generated_sat_workorder_is_shown_in_result_detail(self):
+        from warehouse import WarehouseResult
+        dialog = WarehouseBatchDialog([WarehouseItem('1')], 'receive_sat_internal', Mock())
+        try:
+            result = WarehouseResult(dialog.items[0], status='success', step='Completado',
+                                     generated_sat_ot='123456')
+            dialog._progress(0, result)
+            self.assertIn('OT generada: 123456', dialog.table.item(0, 5).text())
+        finally:
+            dialog.deleteLater(); self.app.processEvents()
+
+    def test_internal_batch_requires_explicit_destination_and_freezes_it_for_execution(self):
+        from PySide6.QtWidgets import QMessageBox
+        dialog=WarehouseBatchDialog([WarehouseItem('1'),WarehouseItem('2')], 'receive_sat_internal', Mock())
+        try:
+            with patch.object(dialog,'_launch_worker') as launch, \
+                    patch('warehouse_ui.QMessageBox.information') as warning, \
+                    patch('warehouse_ui.QMessageBox.question', return_value=QMessageBox.Yes) as question:
+                dialog.start_operation()
+                warning.assert_called_once();question.assert_not_called();launch.assert_not_called()
+                dialog.sat_laboratory_combo.setCurrentIndex(dialog.sat_laboratory_combo.findData('LAB-ARA'))
+                dialog.start_operation()
+                self.assertEqual(dialog.sat_laboratory,'LAB-ARA')
+                self.assertIn('LAB-ARA',question.call_args.args[2])
+                self.assertIn('1, 2',question.call_args.args[2])
+                launch.assert_called_once()
+        finally:
+            dialog.deleteLater();self.app.processEvents()
 
     def setUp(self):
         patcher = patch('warehouse_ui.WAREHOUSE_DEVELOPMENT_MODE', False, create=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        links=patch('ui_qt.get_internal_sat_orders',return_value=[])
+        links.start();self.addCleanup(links.stop)
 
     def test_cancel_confirmation_never_creates_worker(self):
         from PySide6.QtWidgets import QMessageBox

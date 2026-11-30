@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QFormLayout,QLabe
 from failure_picker import FailurePathPicker
 from preview_lifecycle import cancel_readonly_preview
 from rounded_table import RoundedTableFrame
+from themed_progress import ThemedProgressBar
 from worklog_limits import WORKLOG_SUMMARY_MAX_LENGTH,summary_length
 from technician_repair import reviewed_repair,run_repair,RepairPreparer,inspect_repair_recovery,repair_plan_from_record
 from technician_sat import incident_required
@@ -114,7 +115,7 @@ class RepairProgressDialog(QDialog):
             self.table.setItem(i,0,QTableWidgetItem(text));self.table.setItem(i,1,QTableWidgetItem('Pendiente'));self.table.setRowHeight(i,42)
         self.table_frame=RoundedTableFrame(self.table,self)
         layout.addWidget(self.table_frame)
-        self.bar=QProgressBar();self.bar.setRange(0,len(self.STAGES));self.bar.setValue(0);layout.addWidget(self.bar)
+        self.bar=ThemedProgressBar();self.bar.setRange(0,len(self.STAGES));self.bar.setValue(0);layout.addWidget(self.bar)
         self.print_status=QLabel('El parte se solicitará únicamente tras verificar la operación.');self.print_status.setWordWrap(True);layout.addWidget(self.print_status)
         buttons = QHBoxLayout()
         self.stop_button = QPushButton('Abortar')

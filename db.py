@@ -2,13 +2,14 @@
 import sqlite3
 import logging
 import json
+import re
 from datetime import datetime, timedelta
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 from typing import List, Tuple, Optional
 from config import load_config
-from app_paths import BACKUP_DIR
+from app_paths import BACKUP_DIR, LOG_DIR
 from search_filters import normalize_filter_value
 
 
@@ -40,6 +41,7 @@ def init_db():
         _migrate_fault_descriptions(conn)
         _migrate_detailed_descriptions(conn)
         _migrate_priorities(conn)
+        _migrate_internal_sat_orders(conn)
     finally:
         conn.close()
 
@@ -365,16 +367,98 @@ def clear_current_priority_snapshot(project: str) -> bool:
         conn.close()
 
 
-def apply_warehouse_status(ot: str, status: str, checked_at: str | None = None) -> bool:
+def _migrate_internal_sat_orders(conn):
+    """Keep generated workshop orders outside Maximo's imported/fault fields."""
+    if conn.execute("SELECT 1 FROM client_migrations WHERE name='internal_sat_orders_v1'").fetchone():
+        return
+    conn.execute("""CREATE TABLE IF NOT EXISTS internal_sat_orders (
+        operation_id TEXT PRIMARY KEY,
+        source_ot TEXT NOT NULL,
+        generated_ot TEXT NOT NULL,
+        laboratory TEXT NOT NULL,
+        confirmed_at TEXT NOT NULL,
+        UNIQUE(source_ot, generated_ot)
+    )""")
+    conn.execute('CREATE INDEX IF NOT EXISTS internal_sat_orders_source ON internal_sat_orders(source_ot)')
+    _restore_internal_sat_history(conn)
+    conn.execute("INSERT OR IGNORE INTO client_migrations (name) VALUES ('internal_sat_orders_v1')")
+    conn.commit()
+
+
+def _valid_internal_sat_order(source, child, laboratory, operation):
+    return (isinstance(child,str) and re.fullmatch(r'\d+',child) and child!=source
+            and isinstance(laboratory,str) and re.fullmatch(r'LAB-[A-Z0-9]{1,4}',laboratory)
+            and isinstance(operation,str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}',operation))
+
+
+def _restore_internal_sat_history(conn):
+    """One-time import of already verified local results, without changing tracking."""
+    reports=[]
+    for path in (LOG_DIR / 'almacen-operaciones').glob('*-result.json'):
+        try:
+            reports.append((path.stat().st_mtime,path))
+        except OSError:
+            continue
+    for stamp,path in sorted(reports,reverse=True)[:150]:
+        try:
+            if path.stat().st_size>8_000_000:
+                continue
+            data=json.loads(path.read_text(encoding='utf-8'))
+            if data.get('action')!='receive_sat_internal' or data.get('simulation'):
+                continue
+            for result in data.get('results',[]):
+                source=result['item']['ot']
+                child=result.get('generated_sat_ot','');laboratory=result.get('sat_laboratory','')
+                operation=result.get('operation_id','')
+                if (result.get('status') not in ('success','already_done') or result.get('verified_status')!='ISSUE'
+                        or not _valid_internal_sat_order(source,child,laboratory,operation)
+                        or not conn.execute('SELECT 1 FROM maximo WHERE OT=?',(source,)).fetchone()):
+                    continue
+                conn.execute('INSERT OR IGNORE INTO internal_sat_orders VALUES (?,?,?,?,?)',
+                             (operation,source,child,laboratory,datetime.fromtimestamp(stamp).isoformat(timespec='seconds')))
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            logging.debug('No se pudo recuperar el vínculo SAT de %s',path.name,exc_info=True)
+
+
+def get_internal_sat_orders(ot=None):
+    """Local creation evidence, newest first; no Maximo read or enrichment request."""
+    with closing(get_connection()) as conn:
+        query='SELECT source_ot,generated_ot,laboratory,operation_id,confirmed_at FROM internal_sat_orders'
+        args=()
+        if ot is not None:
+            query+=' WHERE source_ot=?'
+            args=(str(ot).strip(),)
+        rows=conn.execute(query+' ORDER BY confirmed_at DESC,operation_id',args).fetchall()
+    names=('source_ot','generated_ot','laboratory','operation_id','confirmed_at')
+    return [dict(zip(names,row)) for row in rows]
+
+
+def apply_warehouse_status(ot: str, status: str, checked_at: str | None = None, *,
+                           generated_sat_ot='', sat_laboratory='', operation_id='') -> bool:
     """Reflect a verified warehouse operation without marking a full sync or locking status."""
     checked_at = checked_at or datetime.now().isoformat(timespec="seconds")
+    ot=str(ot).strip()
+    status=normalize_filter_value(status)
+    has_sat=bool(generated_sat_ot or sat_laboratory or operation_id)
+    if has_sat and (not _valid_internal_sat_order(ot,generated_sat_ot,sat_laboratory,operation_id) or status!='SAT INT'):
+        raise ValueError('Falta una confirmación válida de la OT y laboratorio de SAT interno.')
     with closing(get_connection()) as conn:
-        cursor = conn.execute(
-            "UPDATE maximo SET Seguimiento=?, Ultima_comprobacion_estado=? WHERE OT=?",
-            (normalize_filter_value(status), checked_at, str(ot).strip()),
-        )
-        conn.commit()
-        return cursor.rowcount == 1
+        with conn:
+            cursor = conn.execute(
+                "UPDATE maximo SET Seguimiento=?, Ultima_comprobacion_estado=? WHERE OT=?",
+                (status, checked_at, ot),
+            )
+            if cursor.rowcount != 1:
+                return False
+            if has_sat:
+                existing=conn.execute('SELECT source_ot,generated_ot,laboratory FROM internal_sat_orders WHERE operation_id=?',
+                                      (operation_id,)).fetchone()
+                if existing is not None and existing!=(ot,generated_sat_ot,sat_laboratory):
+                    raise RuntimeError('La OT SAT guardada para este intento no coincide. No se sobrescribirá.')
+                if existing is None:
+                    conn.execute('INSERT INTO internal_sat_orders VALUES (?,?,?,?,?)',
+                                 (operation_id,ot,generated_sat_ot,sat_laboratory,checked_at))
+        return True
 
 
 def apply_observed_status(ot: str, status: str, checked_at: str | None = None) -> bool:

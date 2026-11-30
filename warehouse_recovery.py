@@ -10,7 +10,7 @@ import threading
 from uuid import uuid4
 
 from app_paths import LOG_DIR, create_unique_file
-from warehouse import WarehouseItem, FINAL_STATES
+from warehouse import WarehouseItem, FINAL_STATES, ACTIONS as ACTION_DEFINITIONS
 
 _guard = threading.RLock()
 PHASES = {'preparing', 'route_attempted', 'confirmation_attempted', 'details_attempted', 'verified', 'complete'}
@@ -19,6 +19,31 @@ ACTIONS = set(FINAL_STATES)
 
 class PendingOperationError(RuntimeError):
     pass
+
+
+def warehouse_retry_allowed(record):
+    """Only an explicit saved request with no possible FINAL submission can resume."""
+    if not record or record.get('action') not in ('receive','dispatch','receive_sat_internal','receive_sat_external'):
+        return False
+    action = record['action']
+    request = record.get('reviewed_request')
+    if (record.get('phase') not in ('route_attempted','confirmation_attempted')
+            or record.get('verified_status') or record.get('generated_sat_ot')
+            or type(record.get('confirmation_attempted')) is not bool
+            or record.get('initial_state') != ACTION_DEFINITIONS[action].initial_status
+            or not isinstance(request,dict) or request.get('kind') != 'warehouse-v1'
+            or request.get('action') != action or not isinstance(request.get('details'),str)
+            or not isinstance(request.get('sat_laboratory'),str)):
+        return False
+    if action.startswith('receive_sat_'):
+        # The first Accept opens the mandatory SAT form; only its OK submits the SAT.
+        if (record.get('details_attempted') is not False
+                or type(record.get('history_before')) is not int or record['history_before'] < 0):
+            return False
+        if action == 'receive_sat_internal' and not re.fullmatch(r'LAB-[A-Z0-9]{1,4}',request['sat_laboratory']):
+            return False
+        return True
+    return record.get('confirmation_attempted') is False
 
 
 def preparation_retry_allowed(record):
@@ -168,6 +193,15 @@ class RecoveryStore:
                 raise PendingOperationError('La preparación cambió o ya se intentó Enrutar; revisa de nuevo la OT.')
             return self.update(current,'preparing',reviewed_request=reviewed_request,
                                retry_count=current.get('retry_count',0)+1)
+
+    def resume_warehouse(self, record, reviewed_request):
+        with _guard:
+            current = self.get(record['item']['ot'])
+            if (not warehouse_retry_allowed(current)
+                    or current['operation_id'] != record['operation_id']
+                    or current['reviewed_request'] != reviewed_request):
+                raise PendingOperationError('El intento cambió o su confirmación final ya pudo enviarse. Revisa de nuevo el resultado.')
+            return self.update(current,'route_attempted',retry_count=current.get('retry_count',0)+1)
 
     def resume_repair_preparation(self, record, reviewed_request):
         with _guard:

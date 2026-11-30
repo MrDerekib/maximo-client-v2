@@ -26,6 +26,8 @@ class Operation:
     operation_id: str = ''
     pending: bool = False
     muted: bool = False
+    generated_sat_ot: str = ''
+    sat_laboratory: str = ''
 
 
 RESULTS = {
@@ -64,6 +66,8 @@ def _pending_row(record):
                            datetime.now().astimezone()),
         operation_id=record['operation_id'], pending=True,
         muted=bool(record.get('mute_startup')),
+        generated_sat_ot=record.get('generated_sat_ot',''),
+        sat_laboratory=record.get('sat_laboratory',''),
     )
 
 
@@ -96,6 +100,7 @@ def read_operations(store, pending, *, history=False):
                 rows[row.operation_id] = Operation(
                     row.ot, action, 'Resuelta por otra vía', 'Revisión en Maximo',
                     row.detail, data.get('observed_status', ''), row.at, row.operation_id,
+                    generated_sat_ot=row.generated_sat_ot,sat_laboratory=row.sat_laboratory,
                 )
                 continue
             for index, result in enumerate(data['results']):
@@ -111,6 +116,8 @@ def read_operations(store, pending, *, history=False):
                     identity, action, label, result.get('step', ''),
                     result.get('detail', ''), result.get('verified_status', ''),
                     _operation_time(data.get('recovered_at'), fallback), operation_id,
+                    generated_sat_ot=result.get('generated_sat_ot',''),
+                    sat_laboratory=result.get('sat_laboratory',''),
                 ))
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
             logging.debug('No se pudo leer el informe local %s', path.name, exc_info=True)
@@ -198,7 +205,7 @@ class OperationsDialog(QDialog):
     def _render(self, *_):
         previous = self._current()
         query = self.search.text().strip()
-        self.rows = [row for row in self._all_rows if query in row.ot]
+        self.rows = [row for row in self._all_rows if query in row.ot or query in row.generated_sat_ot]
         self.table.setRowCount(len(self.rows))
         selected = -1
         for index, row in enumerate(self.rows):
@@ -233,7 +240,10 @@ class OperationsDialog(QDialog):
         row = self._current()
         self.retry_button.setEnabled(bool(row and row.pending))
         self.mute_button.setEnabled(bool(row and row.pending and not row.muted))
-        self.detail.setPlainText('\n'.join(part for part in (row.step, row.detail) if part) if row else '')
+        text='\n'.join(part for part in (row.step,row.detail) if part) if row else ''
+        if row and row.generated_sat_ot:
+            text+=f'\nOT SAT interno: {row.generated_sat_ot}\nLaboratorio: {row.sat_laboratory}'
+        self.detail.setPlainText(text)
 
     def _review_current(self):
         row = self._current()

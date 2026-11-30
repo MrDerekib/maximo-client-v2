@@ -237,6 +237,17 @@ def readable_color(color, backgrounds, target=7):
     return endpoint
 
 
+def state_fill(accent, backgrounds, target):
+    """Distinct state fill, keeping the theme hue and normal surfaces independent."""
+    start=[int(backgrounds[0][i:i+2],16) for i in (1,3,5)]
+    end=[int(accent[i:i+2],16) for i in (1,3,5)]
+    for step in range(1,101):
+        fill='#'+''.join(f'{round(a+(b-a)*step/100):02x}' for a,b in zip(start,end))
+        if min(contrast_ratio(fill,bg) for bg in backgrounds)>=target:
+            return fill
+    return readable_color(accent,backgrounds,target)
+
+
 def effective_palette(base, profile="normal"):
     colors = dict(base)
     surfaces = [colors[k] for k in ("canvas", "surface", "subtle", "control", "header")]
@@ -263,6 +274,12 @@ def effective_palette(base, profile="normal"):
         colors.setdefault("tracking_"+role, tone)
     colors["on_accent"] = readable_color("#ffffff", [colors["accent"]], 4.5)
     colors["on_nav"] = readable_color("#ffffff", [colors["nav"]], 4.5)
+    colors['selection']=state_fill(colors.get('selection',colors['accent']),
+                                   [colors['surface'],colors['subtle']],2)
+    colors['selection_text']=readable_color(colors['text'],[colors['selection']],
+                                            7 if profile_for(profile).contrast else 4.5)
+    colors['progress_fill']=readable_color(colors.get('progress_fill',colors['accent']),[colors['control']],3)
+    colors['progress_text']=readable_color(colors['text'],[colors['progress_fill']],4.5)
     return colors
 
 
@@ -282,15 +299,15 @@ def application_legibility_css(profile):
     return f"""
     QLabel, QLineEdit, QComboBox, QSpinBox, QAbstractSpinBox, QCheckBox,
     QRadioButton, QTextEdit, QPlainTextEdit, QTableView, QListView, QMenu,
-    QPushButton, QStatusBar {{ font-size: {size}px; font-weight: {settings.weight}; }}
+    QPushButton, QStatusBar, QProgressBar {{ font-size: {size}px; font-weight: {settings.weight}; }}
     QHeaderView#workorderHeader {{ font-size: {size}px; font-weight: 700; }}
     """
 
 
 def appearance_overrides(colors):
     return f"""
-    QTableWidget {{ selection-background-color: {colors['accent_light']}; selection-color: {colors['text']}; }}
-    QTableWidget::item:selected {{ background: {colors['accent_light']}; color: {colors['text']}; }}
+    QTableWidget {{ selection-background-color: {colors['selection']}; selection-color: {colors['selection_text']}; }}
+    QTableWidget::item:selected {{ background: {colors['selection']}; color: {colors['selection_text']}; }}
     QPushButton#primary {{ color: {colors['on_accent']}; }}
     QListWidget#profileList::item:selected {{ color: {colors['on_nav']}; }}
     QPushButton#nav:checked {{ color: {colors['on_nav']}; }}
@@ -387,8 +404,8 @@ def component_css(colors, assets_dir):
         background: {colors['accent']}; color: {colors['on_accent']};
         border: 2px solid {colors['accent']}; }}
     QProgressBar {{ background: {colors['control']}; color: {colors['text']};
-        border: 1px solid {colors['border_strong']}; border-radius: 4px; min-height: 16px; text-align: center; }}
-    QProgressBar::chunk {{ background: {colors['accent_light']}; border-radius: 3px; }}
+        border: 1px solid {colors['border_strong']}; border-radius: 4px; min-height: 22px; text-align: center; }}
+    QProgressBar::chunk {{ background: {colors['progress_fill']}; border-radius: 3px; }}
     QScrollBar:vertical {{ background: {colors['control']}; width: 14px; margin: 2px; border-radius: 6px; }}
     QScrollBar::handle:vertical {{ background: {colors['muted']}; min-height: 32px; border-radius: 5px; }}
     QScrollBar::handle:vertical:hover {{ background: {colors['accent']}; }}

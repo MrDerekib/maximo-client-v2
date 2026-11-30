@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Maximo Desktop · Acciones de OT",
-  "version": "0.1.0",
+  "version": "1.6.0",
   "description": "Acciones de la OT y seguimiento en el panel lateral de Edge.",
   "permissions": [
     "storage",

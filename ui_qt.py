@@ -31,6 +31,7 @@ from search_input import SearchLineEdit
 from column_widths import ColumnWidthHeader
 from rounded_table import RoundedTableFrame
 from ui_activity_icon import RefreshIcon, set_list_update_busy
+from themed_progress import ThemedProgressDialog as QProgressDialog
 from native_titlebar import NativeTitleBarStyler
 from typography import FONT_OPTIONS, normalize_font, apply_font
 from app_paths import APP_ROOT, BACKUP_DIR, CONFIG_PATH, DB_PATH, DEVELOPMENT_MODE, DOWNLOAD_DIR, PROGRAM_DIR, EDGE_PROFILE_DIR, EXPORT_DIR, LOG_DIR, PROFILES_PATH, UPDATE_CACHE_DIR, WAREHOUSE_DEVELOPMENT_MODE
@@ -50,7 +51,7 @@ from db import (
     clear_current_priority_snapshot, current_priority_ots, current_priority_snapshots,
     delete_all_inactive_records, delete_inactive_record, fetch_data, filter_choices,
     fault_description_candidate_count, detailed_description_candidate_count,
-    enrichment_candidate_count, get_detailed_description, inactive_tracking_candidate_count, init_db,
+    enrichment_candidate_count, get_detailed_description, get_internal_sat_orders, inactive_tracking_candidate_count, init_db,
     replace_priority_snapshot, update_priority_expiration,
 )
 from maximo_client import REPAIR_REPORT_STATUSES, cleanup_edge_profile, open_ot, verify_credentials
@@ -163,11 +164,29 @@ ACTIVE_FONT_FAMILY = ""
 ACTIVE_COLORS = effective_palette(THEME_PALETTES[ACTIVE_THEME])
 
 
+SAT_ORDERS_ROLE = Qt.UserRole + 4
+
+
+def _sat_link_icon():
+    pixmap=QIcon(str(PROGRAM_DIR / 'ui_assets' / 'linked-sat.svg')).pixmap(40,40)
+    painter=QPainter(pixmap)
+    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    painter.fillRect(pixmap.rect(),QColor(ACTIVE_COLORS['text']))
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    return QIcon(pixmap)
+
+
 def _style_tracking_item(item, enabled, default_color, cache=None):
     """Apply/reset only the tracking cell; selection still uses the table palette."""
     cache = cache if cache is not None else {}
     value = item.text()
     item.setToolTip(workorder_status_label(value, include_code=True))
+    linked=item.data(SAT_ORDERS_ROLE) or []
+    if linked:
+        description='\n'.join(f"OT SAT {row['generated_ot']} · {row['laboratory']}" for row in linked)
+        item.setToolTip(item.toolTip()+'\n\n'+description+
+                        '\nVínculo de SAT interno guardado por MD. Doble clic para ver y copiar.')
     if enabled and value not in cache:
         foreground, emphasized = tracking_style(value, ACTIVE_COLORS)
         font = QFont()
@@ -237,8 +256,8 @@ def apply_application_theme(app, preference: str, profile="normal", font_prefere
     for role, key in ((QPalette.Window, "canvas"), (QPalette.WindowText, "text"),
                       (QPalette.Base, "surface"), (QPalette.AlternateBase, "subtle"),
                       (QPalette.Text, "text"), (QPalette.Button, "control"),
-                      (QPalette.ButtonText, "button_text"), (QPalette.Highlight, "accent_light"),
-                      (QPalette.HighlightedText, "text"), (QPalette.ToolTipBase, "surface"),
+                      (QPalette.ButtonText, "button_text"), (QPalette.Highlight, "selection"),
+                      (QPalette.HighlightedText, "selection_text"), (QPalette.ToolTipBase, "surface"),
                       (QPalette.ToolTipText, "text"), (QPalette.Link, "accent"),
                       (QPalette.PlaceholderText, "muted"), (QPalette.LinkVisited, "accent_hover"),
                       (QPalette.Mid, "border_strong"), (QPalette.Dark, "border_strong"),
@@ -261,6 +280,8 @@ def apply_application_theme(app, preference: str, profile="normal", font_prefere
     for calendar in app.allWidgets():
         if isinstance(calendar, QCalendarWidget):
             _style_calendar(calendar)
+        elif isinstance(calendar,QProgressBar):
+            _style_progress_bar(calendar)
     return ACTIVE_THEME
 
 
@@ -268,7 +289,16 @@ class ThemeControlPolisher(QObject):
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Polish and isinstance(watched,QCalendarWidget):
             _style_calendar(watched)
+        elif event.type() == QEvent.Polish and isinstance(watched,QProgressBar):
+            _style_progress_bar(watched)
         return False
+
+
+def _style_progress_bar(bar):
+    palette=bar.palette()
+    palette.setColor(QPalette.Highlight,QColor(ACTIVE_COLORS['progress_fill']))
+    palette.setColor(QPalette.HighlightedText,QColor(ACTIVE_COLORS['progress_text']))
+    bar.setPalette(palette)
 
 
 def _style_calendar(calendar):
@@ -2085,6 +2115,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         else:
             self._deep_link_ot = ""
         priority_ots = current_priority_ots()
+        sat_orders=get_internal_sat_orders()
+        linked_sat={}
+        for order in sat_orders:
+            linked_sat.setdefault(order['source_ot'],[]).append(order)
         self._refresh_priority_button_label()
         self.priority_only_button.setVisible(bool(priority_ots))
         if not priority_ots and self.priority_only_button.isChecked():
@@ -2098,7 +2132,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self._apply_table_column_visibility(self.cfg.fault_descriptions_enabled)
         detail_column = self._detail_column()
         snapshot = (tuple(rows), frozenset(priority_ots), self.cfg.fault_descriptions_enabled,
-                    self.cfg.detailed_descriptions_enabled, detail_column)
+                    self.cfg.detailed_descriptions_enabled, detail_column,
+                    tuple(tuple(order.values()) for order in sat_orders))
         filter_key = (self.search_edit.text(), self.search_field(), repr(filters))
         same_filter = getattr(self, '_table_filter_key', None) == filter_key
         if getattr(self, '_table_snapshot', None) == snapshot and self.table.rowCount() == len(rows):
@@ -2112,6 +2147,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         tracking_colors = {}
         colors = {key: QColor(value) for key, value in ACTIVE_COLORS.items()}
         detail_icon = self.style().standardIcon(QStyle.SP_MessageBoxInformation)
+        sat_icon = _sat_link_icon()
         selector = self._workorder_selector
         selection = selector.snapshot_for_refresh() if same_filter and selector.enabled else None
         header = self.table.horizontalHeader()
@@ -2145,6 +2181,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                             item.setIcon(detail_icon)
                             item.setToolTip("Descripción detallada disponible. Doble clic para verla.")
                         if column == self.columns.index("Seguimiento"):
+                            orders=linked_sat.get(str(raw[2]),[])
+                            if orders:
+                                item.setData(SAT_ORDERS_ROLE,orders)
+                                item.setIcon(sat_icon)
                             _style_tracking_item(item, self.tracking_colors_check.isChecked(),
                                 colors["text" if active == 1 else "inactive"], tracking_colors)
                         if column == 0:
@@ -2178,6 +2218,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         tracking_colors = {}
         detail_icon = self.style().standardIcon(QStyle.SP_MessageBoxInformation)
         detail_column = self._detail_column()
+        sat_icon = _sat_link_icon()
         updates_enabled = self.table.updatesEnabled()
         self.table.setUpdatesEnabled(False)
         try:
@@ -2197,6 +2238,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                     _style_presence_item(status,active,priority,self.tracking_colors_check.isChecked(),tracking_colors)
                     tracking = self.table.item(row, self.columns.index("Seguimiento"))
                     if tracking is not None:
+                        if tracking.data(SAT_ORDERS_ROLE):
+                            tracking.setIcon(sat_icon)
                         _style_tracking_item(tracking, self.tracking_colors_check.isChecked(),
                             colors["text" if active == 1 else "inactive"], tracking_colors)
         finally:
@@ -2228,6 +2271,9 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                     self.table.removeRow(row)
                 else:
                     self.table.item(row, 7).setText(allowed[ot])
+                    links=get_internal_sat_orders(ot)
+                    self.table.item(row,7).setData(SAT_ORDERS_ROLE,links)
+                    self.table.item(row,7).setIcon(_sat_link_icon() if links else QIcon())
                     active=self.table.item(row,0).data(Qt.UserRole+2)
                     _style_tracking_item(self.table.item(row,7),self.tracking_colors_check.isChecked(),
                                          QColor(ACTIVE_COLORS['text' if active==1 else 'inactive']))
@@ -2352,6 +2398,9 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         menu.addSeparator()
         if self.cfg.detailed_descriptions_enabled and get_detailed_description(ot)[0]:
             menu.addAction("Ver descripción detallada", lambda: self.show_detailed_description(ot))
+        if get_internal_sat_orders(ot):
+            sat_action=menu.addAction('Ver OT de SAT interno vinculada',lambda:self.show_internal_sat_orders(ot))
+            sat_action.setIcon(_sat_link_icon())
         information_action = menu.addAction("Actualizar datos desde Maximo" +
             (f" ({len(context_ots)} OT)" if len(context_ots) > 1 else ""),
             lambda checked=False, ots=context_ots: self.refresh_selected_information(ots))
@@ -2770,6 +2819,11 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         )
 
     def open_table_cell(self, row, column):
+        if column == self.columns.index('Seguimiento'):
+            ot=self.selected_ot(row)
+            if get_internal_sat_orders(ot):
+                self.show_internal_sat_orders(ot)
+                return
         detail_column = self._detail_column()
         if column == detail_column and self.cfg.detailed_descriptions_enabled:
             ot = self.selected_ot(row)
@@ -2777,6 +2831,18 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                 self.show_detailed_description(ot)
                 return
         self.open_ot_for_row(row)
+
+    def show_internal_sat_orders(self, ot):
+        orders=get_internal_sat_orders(ot)
+        if not orders:
+            return
+        from result_details import ResultDetailsDialog
+        text=f'OT de origen: {ot}\nDatos locales capturados al confirmar el envío en Maximo.\n'
+        for order in orders:
+            text+=(f"\nOT SAT interno: {order['generated_ot']}\nLaboratorio: {order['laboratory']}"
+                   f"\nConfirmado: {order['confirmed_at']}\n")
+        dialog=ResultDetailsDialog(f'OT {ot} · SAT interno',text,sat_ot=orders[0]['generated_ot'],parent=self)
+        dialog.exec()
 
     def show_detailed_description(self, ot):
         text, safe_html = get_detailed_description(ot)
