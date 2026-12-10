@@ -37,7 +37,8 @@ class TechnicianSatDialog(WarehouseBatchDialog):
     def __init__(self, items, open_ot, parent=None, *, selection=None, report_folder=None,
                  autoload=True, retry_records=()):
         records = tuple(retry_records)
-        if records and (len(records)!=len(items) or {r['item']['ot'] for r in records}!={i.ot for i in items}
+        if records and (len({r['item']['ot'] for r in records})!=len(records)
+                        or not {r['item']['ot'] for r in records}.issubset({i.ot for i in items})
                         or not all(preparation_retry_allowed(r) for r in records)):
             raise ValueError('El reintento no corresponde a una preparación sin enrutado.')
         self.retry_records = records
@@ -125,22 +126,27 @@ class TechnicianSatDialog(WarehouseBatchDialog):
     def start_preview(self):
         if self._preview_closed or self.is_running():
             return
+        self.start_button.hide()
+        self.recheck_button.hide()
         self._preview_worker = TechnicianPreviewThread(self.items,self,read_reference=bool(self.retry_records))
         self._preview_worker.ready.connect(self._defaults_ready)
         self._preview_worker.failed.connect(self._preview_failed)
         self._preview_worker.waiting.connect(self.current_step.setText)
-        self._preview_worker.finished.connect(lambda:self.stop_button.setEnabled(False))
+        self._preview_worker.finished.connect(self.stop_button.hide)
         lock = getattr(self.parent(),'update_lock',None)
         if lock is not None:
             lock.acquire(False)
             self._preview_worker.finished.connect(lock.release)
         self.stop_button.setEnabled(True)
+        self.stop_button.show()
         self._preview_worker.start()
 
     def _defaults_ready(self, data):
         if self._preview_closed:return
         if self._preview_worker is not None and self._preview_worker.stop_requested.is_set():
             self.current_step.setText('Consulta detenida. No se ha enviado ninguna OT.')
+            self.recheck_button.setEnabled(True)
+            self.recheck_button.show()
             return
         complete = set(data) == {item.ot for item in self.items}
         unsuitable = [ot for ot, values in data.items() if values['status'] != 'APPR']
@@ -160,6 +166,7 @@ class TechnicianSatDialog(WarehouseBatchDialog):
             self.table.item(row,3).setText('Datos consultados')
             self.table.item(row,5).setText('Estado real: '+defaults['status'])
         self.start_button.setEnabled(self._preview_complete)
+        self.start_button.show()
         self.start_button.setText('Revisar y enviar…')
         if unsuitable:
             self.current_step.setText('Envío deshabilitado: estas OTs no están en APPR: '+', '.join(unsuitable)+'. Revisa la selección.')
@@ -170,6 +177,15 @@ class TechnicianSatDialog(WarehouseBatchDialog):
         if self._preview_closed:return
         self.current_step.setText('No se pudieron consultar los datos: '+message)
         self.start_button.setEnabled(False)
+        self.start_button.hide()
+        self.recheck_button.setEnabled(True)
+        self.recheck_button.show()
+
+    def start_recovery(self, *, confirmed=False):
+        if not self._has_started:
+            self.start_preview()
+            return
+        super().start_recovery(confirmed=confirmed)
 
     def is_running(self):
         return super().is_running() or (self._preview_worker is not None and self._preview_worker.isRunning())

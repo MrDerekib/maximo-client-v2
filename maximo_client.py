@@ -2,9 +2,14 @@ from runtime_limits import configure_numerical_threads
 configure_numerical_threads()
 
 from task_priorities import coordinator, ReadYield
+from login_guard import (
+    MaximoCredentialsError, MaximoLoginError, check_login_access, guarded_login_condition,
+    network_error,
+)
 # maximo_client.py
 import os
 import json
+from copy import deepcopy
 import base64
 import hashlib
 import time
@@ -217,16 +222,66 @@ def repair_extension_toolbar_preferences(extension):
         return {}
 
 
+class EdgeHeadlessStartError(RuntimeError):
+    """Edge headless failed locally before navigating to Maximo."""
+
+
+_background_edge_status = None
+
+
+def background_edge_status(preference):
+    """Report the latest successful launch for the current preference."""
+    last = _background_edge_status
+    if last and last[0] == preference:
+        return last[1], last[2]
+    return ("Escritorio separado" if preference == "desktop" and os.name == "nt" else "Edge headless"), False
+
+
+def _launch_background_edge(options, preference):
+    global _background_edge_status
+
+    def launch_desktop():
+        from desktop_edge import DesktopEdgeService
+        service = DesktopEdgeService()
+        try:
+            driver = webdriver.Edge(options=options, service=service)
+            driver._maximo_separate_desktop = True
+            return driver
+        except Exception:
+            service.stop()
+            raise
+
+    if os.name == "nt" and preference == "desktop":
+        driver = launch_desktop()
+        _background_edge_status = (preference, "Escritorio separado", False)
+        return driver
+
+    headless_options = deepcopy(options)
+    headless_options.add_argument("--headless=new")
+    headless_options.add_argument("--disable-gpu")
+    headless_options.add_argument("--window-position=-32000,-32000")
+    try:
+        # Only the WebDriver constructor is eligible. No navigation or login has run.
+        driver = webdriver.Edge(options=headless_options)
+    except (WebDriverException, OSError) as exc:
+        if os.name != "nt":
+            raise
+        if preference != "fallback":
+            raise EdgeHeadlessStartError("Edge headless no pudo arrancar.") from exc
+        logging.warning("No pudo arrancar Edge headless. Se iniciará Edge en un escritorio separado.")
+        driver = launch_desktop()
+        _background_edge_status = (preference, "Escritorio separado", True)
+        return driver
+    _background_edge_status = (preference, "Edge headless", False)
+    return driver
+
+
 def setup_driver(headless=True, profile_dir=None, download_dir=None, force_repair_extension=False, report_color=False):
     cfg = load_config()
     logging.info("Inicializando Edge...")
 
     options = EdgeOptions()
     extension_preferences = {}
-    if headless:
-        options.add_argument("--headless=new")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--window-position=-32000,-32000")
     options.add_argument("--no-sandbox")
 
     # PERFIL AISLADO (clave para que quit() no mate otras ventanas)
@@ -264,7 +319,10 @@ def setup_driver(headless=True, profile_dir=None, download_dir=None, force_repai
         prefs["printing.print_preview_sticky_settings"] = visible_ot_print_preferences(color=True) if report_color else visible_ot_print_preferences()
     options.add_experimental_option("prefs", prefs)
 
-    driver = webdriver.Edge(options=options)
+    if headless:
+        driver = _launch_background_edge(options, getattr(cfg, "background_edge_mode", "headless"))
+    else:
+        driver = webdriver.Edge(options=options)
     try:
         driver.set_page_load_timeout(PAGE_TIMEOUT)
     except Exception:
@@ -280,24 +338,25 @@ def login(driver, headless=True, username=None, password=None):
         username, password = get_credentials()
     if not username or not password:
         logging.warning("No hay credenciales configuradas.")
-        raise RuntimeError("No hay credenciales configuradas.")
+        raise MaximoCredentialsError("Configura las credenciales de Maximo.")
 
     url = cfg.maximo_url
 
-    max_attempts = 3
-    for attempt in range(max_attempts):
-        logging.info(f"Cargando página de login (intento {attempt+1}/{max_attempts})...")
-        try:
-            driver.get(url)
-            wait_for(driver, EC.element_to_be_clickable((By.ID, "username")),
-                     "formulario de login")
-            wait_for(driver, EC.element_to_be_clickable((By.ID, "password")),
-                     "campo de contraseña")
-            break
-        except TimeoutException:
-            if attempt == max_attempts - 1:
-                raise RuntimeError("No se pudo cargar la página de login.")
-
+    logging.info("Cargando página de login...")
+    try:
+        driver.get(url)
+        wait_for(driver, guarded_login_condition(EC.element_to_be_clickable((By.ID, "username"))),
+                 "formulario de login")
+        wait_for(driver, guarded_login_condition(EC.element_to_be_clickable((By.ID, "password"))),
+                 "campo de contraseña")
+    except TimeoutException as error:
+        check_login_access(driver)
+        raise MaximoLoginError("No se pudo cargar el formulario de Maximo. Causa sin determinar.") from error
+    except WebDriverException as error:
+        failure = network_error(error)
+        if failure is None:
+            raise
+        raise failure from error
 
     logging.info("Ingresando credenciales...")
     driver.find_element(By.ID, "username").clear()
@@ -306,18 +365,32 @@ def login(driver, headless=True, username=None, password=None):
     driver.find_element(By.ID, "password").send_keys(password + Keys.RETURN)
 
     def logged_in(browser):
+        check_login_access(browser)
         for error_div in browser.find_elements(By.CLASS_NAME, "errorText"):
             if not error_div.is_displayed() or not error_div.text.strip():
                 continue
-            raise RuntimeError(
-                "Login rechazado por Maximo, compruebe que sus credenciales son correctas y Máximo funciona correctamente."
-            )
+            message = error_div.text.casefold()
+            if any(marker in message for marker in (
+                "bmxaa7901e", "invalid username", "invalid user name", "invalid password",
+                "usuario o contraseña", "usuario y contraseña", "credenciales no válidas",
+            )):
+                raise MaximoCredentialsError("Login rechazado por Maximo. Comprueba las credenciales en Configuración.")
+            raise MaximoLoginError("Maximo rechazó el inicio de sesión. Causa sin determinar.")
         return (
             EC.invisibility_of_element_located((By.ID, "username"))(browser)
             and browser.execute_script("return typeof sendEvent === 'function';")
         )
 
-    wait_for(driver, logged_in, "inicio de sesión")
+    try:
+        wait_for(driver, logged_in, "inicio de sesión")
+    except TimeoutException as error:
+        check_login_access(driver)
+        raise MaximoLoginError("Maximo no completó el inicio de sesión. Causa sin determinar.") from error
+    except WebDriverException as error:
+        failure = network_error(error)
+        if failure is None:
+            raise
+        raise failure from error
     logging.info("Login exitoso. Continuando...")
 
 
@@ -344,11 +417,11 @@ def verify_credentials(username: str, password: str) -> None:
 def open_workorders_app(driver, headless=True):
     logging.info("Accediendo a la sección de filtros...")
     driver.execute_script("sendEvent('changeapp','startcntr','WO_TR',3);")
-    wait_for(driver, EC.element_to_be_clickable((By.ID, "mx38-lb4")),
+    wait_for(driver, guarded_login_condition(EC.element_to_be_clickable((By.ID, "mx38-lb4"))),
              "listado de órdenes de trabajo")
     wait_for(driver, EC.element_to_be_clickable((By.ID, "quicksearch")),
              "búsqueda de órdenes de trabajo")
-    if headless:
+    if headless and getattr(driver, "_maximo_separate_desktop", False) is not True:
         driver.set_window_position(-32000, -32000)
     logging.info("Sección de filtros abierta.")
 
@@ -552,6 +625,7 @@ def open_ot(
     ot: str, headless: bool = False, report_action: str | None = None,
     close_after_direct_print: bool = False,
     on_workorder_started=None, on_workorder_closed=None,
+    verified_repair=None,
 ):
     """
     Abre Maximo, entra en la aplicación de OT favorita y busca una OT concreta.
@@ -569,8 +643,12 @@ def open_ot(
     repair_extension_loaded = not headless and (
         report_action is not None or getattr(cfg, "repair_extension_enabled", False)
     )
-    from report_stamp import verified_discard_ots
-    discarded_ots = verified_discard_ots() if repair_extension_loaded and getattr(cfg, "repair_irreparable_stamp_enabled", True) else set()
+    from report_stamp import verified_discard_ots, is_verified_discard, verify_loaded_discard
+    stamp_enabled = repair_extension_loaded and getattr(cfg, "repair_irreparable_stamp_enabled", True)
+    discarded_ots = verified_discard_ots() if stamp_enabled else set()
+    # The verified result must reach automatic printing even if the local DB is locked.
+    if stamp_enabled and is_verified_discard(verified_repair, ot):
+        discarded_ots.add(str(ot))
     report_color = report_action == "print" and str(ot) in discarded_ots
     profile_dir = create_edge_profile("maximo-ot-")
     logging.info(f"OT {ot}: usando perfil temporal {profile_dir}")
@@ -620,6 +698,18 @@ def open_ot(
                 timeout=45,
             )
         if repair_extension_loaded:
+            if (report_action == 'print' and stamp_enabled and str(ot) not in discarded_ots
+                    and verify_loaded_discard(driver, ot)):
+                # Color is an Edge startup preference. Restart once, before requesting
+                # any report/print, and carry the positive evidence through directly.
+                logging.info('OT %s: desecho confirmado en Maximo; preparando sesión de impresión en color', ot)
+                driver.quit()
+                driver = None
+                cleanup_edge_profile(profile_dir)
+                return open_ot(ot, headless=headless, report_action=report_action,
+                    close_after_direct_print=close_after_direct_print,
+                    on_workorder_started=on_workorder_started, on_workorder_closed=on_workorder_closed,
+                    verified_repair={'ot': str(ot), 'action': 'discard', 'status': 'CLOSE'})
             driver.execute_script(
                 "window.sessionStorage.setItem('maximoDesktop.discardedOts', JSON.stringify(arguments[0]));",
                 sorted(discarded_ots),

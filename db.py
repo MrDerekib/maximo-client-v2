@@ -42,6 +42,11 @@ def init_db():
         _migrate_detailed_descriptions(conn)
         _migrate_priorities(conn)
         _migrate_internal_sat_orders(conn)
+        conn.execute('CREATE TABLE IF NOT EXISTS shared_state_outbox (destination TEXT NOT NULL, ot TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(destination, ot))')
+        conn.execute('CREATE TABLE IF NOT EXISTS shared_history_imports (ot TEXT PRIMARY KEY, revision TEXT NOT NULL)')
+        conn.execute('CREATE TABLE IF NOT EXISTS shared_history_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        conn.execute('CREATE TABLE IF NOT EXISTS shared_history_evidence (ot TEXT NOT NULL, digest TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+        conn.commit()
     finally:
         conn.close()
 
@@ -436,7 +441,8 @@ def get_internal_sat_orders(ot=None):
 def apply_warehouse_status(ot: str, status: str, checked_at: str | None = None, *,
                            generated_sat_ot='', sat_laboratory='', operation_id='') -> bool:
     """Reflect a verified warehouse operation without marking a full sync or locking status."""
-    checked_at = checked_at or datetime.now().isoformat(timespec="seconds")
+    from shared_cache import enabled
+    checked_at = checked_at or datetime.now().isoformat(timespec="microseconds" if enabled() else "seconds")
     ot=str(ot).strip()
     status=normalize_filter_value(status)
     has_sat=bool(generated_sat_ot or sat_laboratory or operation_id)
@@ -450,6 +456,8 @@ def apply_warehouse_status(ot: str, status: str, checked_at: str | None = None, 
             )
             if cursor.rowcount != 1:
                 return False
+            from shared_workflow import queue_state
+            queue_state(conn, ot, status, checked_at)
             if has_sat:
                 existing=conn.execute('SELECT source_ot,generated_ot,laboratory FROM internal_sat_orders WHERE operation_id=?',
                                       (operation_id,)).fetchone()
@@ -469,7 +477,7 @@ def apply_observed_status(ot: str, status: str, checked_at: str | None = None) -
     return apply_warehouse_status(ot, status, checked_at)
 
 
-def update_database_from_df(df):
+def update_database_from_df(df, *, shared_observation=None):
     init_db()  # Incluye la migración antes de importar.
     conn = get_connection()
     cur = conn.cursor()
@@ -477,13 +485,20 @@ def update_database_from_df(df):
     new_entries = 0
     updated_entries = 0
 
-    seen_at = datetime.now().isoformat(timespec="seconds")
+    seen_at = shared_observation or datetime.now().isoformat(timespec="seconds")
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if shared_observation:
+            last = cur.execute("SELECT value FROM shared_history_state WHERE key='list_observation'").fetchone()
+            if last and last[0] >= seen_at:
+                return 0, 0
+            cur.execute("INSERT OR REPLACE INTO shared_history_state VALUES ('list_observation',?)", (seen_at,))
         for row in df.itertuples(index=False, name=None):
             ot = str(row[0]).replace('\u00a0', ' ').strip()
+            # Only actual export presence promotes shared history into normal automatic work.
+            cur.execute('DELETE FROM shared_history_imports WHERE ot=?', (ot,))
             cur.execute(
-                "SELECT Descripción, Nº_de_serie, Fecha, Cliente, Tipo_de_trabajo, Seguimiento, Planta "
+                "SELECT Descripción, Nº_de_serie, Fecha, Cliente, Tipo_de_trabajo, Seguimiento, Planta, Ultima_comprobacion_estado "
                 "FROM maximo WHERE REPLACE(OT, ' ', ' ') = REPLACE(?, ' ', ' ')",
                 (ot,),
             )
@@ -494,7 +509,9 @@ def update_database_from_df(df):
                              for index, value in enumerate(new_data))
 
             if existing:
-                existing_data = tuple("" if v is None else str(v).replace(' ', ' ').strip() for v in existing)
+                if shared_observation and existing[7] and existing[7] >= seen_at:
+                    new_data = (*new_data[:5], existing[5], new_data[6])
+                existing_data = tuple("" if v is None else str(v).replace(' ', ' ').strip() for v in existing[:7])
                 if existing_data != new_data:
                     cur.execute(
                         """
@@ -518,7 +535,7 @@ def update_database_from_df(df):
                 new_entries += 1
 
         # Solo una importación completa y correcta puede desactivar las OT ausentes.
-        cur.execute("UPDATE maximo SET Activo = 0 WHERE Activo IS NULL OR Activo = 1 AND Ultima_vez_visto <> ?", (seen_at,))
+        cur.execute("UPDATE maximo SET Activo = 0 WHERE (Activo IS NULL OR Activo = 1 AND Ultima_vez_visto <> ?) AND OT NOT IN (SELECT ot FROM shared_history_imports)", (seen_at,))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -573,28 +590,31 @@ _REPAIR_PREPARATION_TRACKING = ("PDTE CONFIRMAR", "EN TALLER", "APPR", "INPRG")
 INACTIVE_RECONCILIATION_TRACKING = (*_REPAIR_PREPARATION_TRACKING, "DAR SALIDA", "ISSUE")
 
 
-def apply_started_workorder(ot: str) -> bool:
-    """Reflect a confirmed start without overwriting a later local lifecycle state."""
-    with closing(get_connection()) as connection:
+def _apply_repair_tracking(ot: str, tracking: str) -> bool:
+    from shared_cache import enabled
+    from shared_workflow import queue_state
+
+    with closing(get_connection()) as connection, connection:
         placeholders = ", ".join("?" for _ in _REPAIR_PREPARATION_TRACKING)
         cursor = connection.execute(
             f"UPDATE maximo SET Seguimiento = ? WHERE OT = ? AND Seguimiento IN ({placeholders})",
-            ("INPRG", ot, *_REPAIR_PREPARATION_TRACKING),
+            (tracking, ot, *_REPAIR_PREPARATION_TRACKING),
         )
-        connection.commit()
+        if cursor.rowcount == 1 and enabled():
+            checked_at = datetime.now().isoformat(timespec="microseconds")
+            connection.execute("UPDATE maximo SET Ultima_comprobacion_estado=? WHERE OT=?", (checked_at, ot))
+            queue_state(connection, str(ot), tracking, checked_at)
         return cursor.rowcount == 1
+
+
+def apply_started_workorder(ot: str) -> bool:
+    """Reflect a confirmed start without overwriting a later local lifecycle state."""
+    return _apply_repair_tracking(ot, "INPRG")
 
 
 def apply_closed_repair(ot: str) -> bool:
-    """Reflect a confirmed repair release; never overwrite a later warehouse CLOSE."""
-    with closing(get_connection()) as connection:
-        placeholders = ", ".join("?" for _ in _REPAIR_PREPARATION_TRACKING)
-        cursor = connection.execute(
-            f"UPDATE maximo SET Seguimiento = ? WHERE OT = ? AND Seguimiento IN ({placeholders})",
-            ("ISSUE", ot, *_REPAIR_PREPARATION_TRACKING),
-        )
-        connection.commit()
-        return cursor.rowcount == 1
+    """Reflect a confirmed repair release without overwriting a later warehouse CLOSE."""
+    return _apply_repair_tracking(ot, "ISSUE")
 
 
 def inactive_tracking_candidates(limit: int | None = 5,

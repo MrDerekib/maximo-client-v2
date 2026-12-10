@@ -340,19 +340,20 @@ class RecoveryTests(TestCase):
         self.assertEqual(finished[0][0],previous)
         self.assertEqual(finished[0][1].status,'success');save.assert_called_once_with('2','CLOSE')
 
-    def test_recovery_dialog_opens_for_review_and_launches_only_read_only_worker(self):
+    def test_technician_recovery_dialog_checks_pending_attempt_without_submitting(self):
         from PySide6.QtWidgets import QApplication
         from warehouse_ui import WarehouseBatchDialog
         app=QApplication.instance() or QApplication([])
         item=WarehouseItem('1')
-        self.store.begin(item,'dispatch',{'Activo':'A','Nº de serie':'S','Planta':'P'},'ISSUE')
-        dialog=WarehouseBatchDialog([item],'dispatch',Mock(),report_folder=self.folder,recovery_only=True)
+        self.store.begin(item,'technician_sat_external',{'Activo':'A','Nº de serie':'S','Planta':'P'},'APPR')
+        dialog=WarehouseBatchDialog([item],'technician_sat_external',Mock(),report_folder=self.folder,recovery_only=True)
         try:
             self.assertIsNone(dialog._worker);self.assertFalse(dialog._has_started)
             with patch.object(dialog,'_launch_worker') as launch, patch('warehouse_ui.QMessageBox.question') as question:
-                dialog.start_reverification()
+                dialog.start_recovery()
             question.assert_not_called()
             self.assertEqual(launch.call_args.args[0][0]['item']['ot'],'1')
+            self.assertNotIn('resume_warehouse',launch.call_args.kwargs)
         finally:
             dialog.deleteLater();app.processEvents()
 

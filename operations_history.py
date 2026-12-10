@@ -152,6 +152,13 @@ class OperationsDialog(QDialog):
         refresh.setToolTip('Volver a leer los resultados guardados en este equipo.')
         refresh.clicked.connect(self.reload)
         tools.addWidget(refresh)
+        if hasattr(parent, "open_shared_client_status"):
+            self.client_status_button = QPushButton("Estado de los clientes")
+            self.client_status_button.clicked.connect(parent.open_shared_client_status)
+            tools.addWidget(self.client_status_button)
+            self.report_button = QPushButton("Reportar un problema")
+            self.report_button.clicked.connect(parent.report_shared_problem)
+            tools.addWidget(self.report_button)
         layout.addLayout(tools)
 
         self.table = QTableWidget(0, 5)
@@ -191,6 +198,10 @@ class OperationsDialog(QDialog):
         self._update_details()
 
     def reload(self, *_):
+        if hasattr(self, "client_status_button"):
+            enabled = bool(self.parent().cfg.shared_cache_root)
+            self.client_status_button.setEnabled(enabled)
+            self.report_button.setEnabled(enabled)
         try:
             pending = self.pending_records()
             self._all_rows = read_operations(self.store, pending, history=self.view.currentIndex() == 1)

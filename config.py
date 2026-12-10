@@ -6,7 +6,7 @@ import shutil
 import sqlite3
 from dataclasses import dataclass, asdict, field, fields
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from app_paths import (
     BACKUP_DIR, BASE_DIR, CONFIG_PATH, DB_PATH, DOWNLOAD_DIR,
@@ -21,8 +21,26 @@ from release_notes import STATE_FILENAME, initialize_history
 import version
 
 LEGACY_CONFIG_PATH = BASE_DIR / "config.json"
+LAB_SHARED_CACHE_ROOT = r"\\11DESCZC5087DQJ\MD-Compartido"
+LAB_SHARED_CACHE_BACKUP = r"\\11DESCZC5087DQM\Laboratorio Badalona\Indra\MD-Compartido"
 DEFAULT_REPAIR_ORIGIN_PROJECTS = ("ATM", "Línea 9")
 _legacy_cleanup_attempted = False
+
+
+def validate_shared_cache_root(value):
+    """Empty disables sharing. A configured destination must be a UNC path."""
+    path = (value or "").strip() if isinstance(value, str) or value is None else None
+    if path == "":
+        return ""
+    if path is None:
+        raise ValueError("Introduce una ruta de red SMB válida.")
+    parsed = PureWindowsPath(path)
+    sep = chr(92)
+    if (not path.startswith(sep * 2) or not parsed.is_absolute()
+            or len(parsed.drive.strip(sep).split(sep)) != 2
+            or parsed.drive.startswith((sep * 2 + "?", sep * 2 + ".")) or ".." in parsed.parts):
+        raise ValueError("Usa una ruta de red con servidor y recurso compartido.")
+    return str(parsed)
 
 
 @dataclass
@@ -34,7 +52,10 @@ class AppConfig:
     dest_folder: str = str(EXPORT_DIR)
     db_path: str = str(DB_PATH)
     auto_update_enabled: bool = False
+    background_edge_mode: str = "fallback" if os.name == "nt" else "headless"
     auto_update_interval_min: int = 10
+    shared_cache_root: str = ""
+    shared_cache_backup: str = ""
     reconciliation_enabled: bool = True
     reconciliation_batch_size: int = 5
     fault_descriptions_enabled: bool = False
@@ -80,6 +101,8 @@ class AppConfig:
         self.download_dir = str(DOWNLOAD_DIR)
         self.dest_folder = str(EXPORT_DIR)
         self.db_path = str(DB_PATH)
+        if self.background_edge_mode not in ("headless", "fallback", "desktop"):
+            self.background_edge_mode = "headless"
         try:
             self.reconciliation_batch_size = min(100, max(1, int(self.reconciliation_batch_size)))
         except (TypeError, ValueError):
@@ -278,6 +301,7 @@ def _migrate_legacy_storage() -> None:
     if load_credentials() != (username, password):
         raise RuntimeError("No se pudieron verificar las credenciales migradas.")
     allowed = {field.name for field in fields(AppConfig)}
+    legacy.setdefault("background_edge_mode", "headless")
     cfg = AppConfig(**{key: value for key, value in legacy.items() if key in allowed})
     save_config(cfg)
 
@@ -287,6 +311,7 @@ def load_config() -> AppConfig:
     _sanitize_legacy_artifacts()
     if CONFIG_PATH.exists():
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        data.setdefault("background_edge_mode", "headless")
         allowed = {field.name for field in fields(AppConfig)} - {"username", "password"}
         cfg = AppConfig(**{key: value for key, value in data.items() if key in allowed})
     else:

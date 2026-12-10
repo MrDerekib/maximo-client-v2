@@ -134,13 +134,14 @@ class TechnicianRetryUiTests(TechnicianRetryTests):
         d._completed((WarehouseResult(self.item,status='failed',step='Preparación incompleta',completed_steps=1),))
         self.assertNotIn('✓ Confirmar acción',d.steps.text())
         self.assertNotIn('✓ Seleccionar acción',d.steps.text())
-        self.assertTrue(d.retry_button.isEnabled())
+        self.assertTrue(d.recheck_button.isEnabled())
+        self.assertFalse(d.recheck_button.isHidden())
 
     def test_result_dialog_retry_opens_review_without_submitting(self):
         self.record()
         d=WarehouseBatchDialog([self.item],'technician_sat_external',Mock(),report_folder=self.folder,recovery_only=True)
         self.addCleanup(d.deleteLater)
-        self.assertTrue(d.retry_button.isEnabled())
+        self.assertEqual(d.start_button.text(),'Revisar y reintentar')
         with patch('technician_sat_ui.TechnicianSatDialog') as cls:
             d.start_preparation_retry()
         cls.assert_called_once();cls.return_value.show.assert_called_once()

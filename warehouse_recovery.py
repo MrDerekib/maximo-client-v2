@@ -154,7 +154,7 @@ class RecoveryStore:
                     stream.write(payload)
                     stream.flush(); os.fsync(stream.fileno())
             except FileExistsError:
-                raise PendingOperationError(f'La OT {item.ot} tiene una operación pendiente. Usa Reverificar.') from None
+                raise PendingOperationError(f'La OT {item.ot} tiene una operación pendiente. Usa Revisar y reintentar.') from None
             except Exception:
                 if created:
                     try: path.unlink(missing_ok=True)

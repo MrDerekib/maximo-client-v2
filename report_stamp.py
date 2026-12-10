@@ -16,13 +16,18 @@ def _table(conn):
                  "(ot TEXT PRIMARY KEY, source TEXT NOT NULL, verified_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
 
 
-def record_verified_discard(result):
+def is_verified_discard(result, ot=None):
     if (not isinstance(result, dict) or result.get('action') != 'discard'
             or result.get('status') != 'CLOSE' or result.get('cancelled')):
         return False
-    ot = str(result.get('ot', '')).strip()
-    if not re.fullmatch(r'\d{5,12}', ot):
+    number = str(result.get('ot', '')).strip()
+    return bool(re.fullmatch(r'\d{5,12}', number) and (ot is None or number == str(ot).strip()))
+
+
+def record_verified_discard(result):
+    if not is_verified_discard(result):
         return False
+    ot = str(result['ot']).strip()
     try:
         with closing(get_connection()) as conn, conn:
             _table(conn)
@@ -32,6 +37,30 @@ def record_verified_discard(result):
     except Exception:
         logging.exception('OT %s: no se pudo conservar la evidencia de desecho para el sello', ot)
         return False
+
+
+def verify_loaded_discard(driver, ot):
+    """Check a closed OT's native history using its current page; never route/save."""
+    from maximo_client import read_workorder_status
+    from warehouse_transport import read_workflow_history_count
+    from workorder_start import WorkorderStarter
+
+    state = read_workorder_status(driver, ot, already_loaded=True).strip().upper()
+    if state != 'CLOSE':
+        return False
+    try:
+        reader = WorkorderStarter(driver, str(ot), timeout=45)
+        count = read_workflow_history_count(driver, reader, 'Desechar equipo')
+        if type(count) is not int or count < 0:
+            raise RuntimeError('No se pudo leer el historial completo de desecho.')
+    except Exception as exc:
+        raise RuntimeError(f'OT {ot}: no se pudo comprobar el desecho para preparar el sello. '
+                           'Vuelve a intentar la impresión.') from exc
+    logging.info('OT %s: historial de desecho consultado para el parte; coincidencias=%d', ot, count)
+    if count == 0:
+        return False
+    record_verified_discard({'ot': str(ot), 'action': 'discard', 'status': 'CLOSE'})
+    return True
 
 
 def verified_discard_ots():

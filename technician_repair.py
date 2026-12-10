@@ -335,7 +335,7 @@ def run_repair(plan, *, progress=None, stop=None, session_factory=WarehouseSessi
             if (not repair_retry_allowed(current)
                     or current['operation_id']!=retry_record['operation_id']
                     or current['item']!=asdict(plan.item) or current['action']!=action):
-                raise RuntimeError('No se permite repetir una reparación que ya pudo confirmarse. Usa Reverificar.')
+                raise RuntimeError('No se permite repetir una reparación que ya pudo confirmarse. Usa Revisar y reintentar.')
         elif current:
             raise RuntimeError('Esta OT tiene una operación pendiente. Revisa su resultado antes de otra acción.')
         stage_progress(0,'Abrir OT y comprobar estado e identidad')
@@ -400,7 +400,10 @@ def run_repair(plan, *, progress=None, stop=None, session_factory=WarehouseSessi
         log_exception('Reparación MD: OT %s detenida sin repetir confirmaciones',plan.item.ot)
         try:context=session.diagnostic_context() if session else None
         except Exception:context=None
-        journal({'event':'repair_error','ot':plan.item.ot,'error_type':type(exc).__name__,'message':str(exc)[:1200],
+        journal({'event':'repair_error','ot':plan.item.ot,'action':action,
+                 'error_type':type(exc).__name__,'message':str(exc)[:1200],
+                 'confirmation_attempted':bool(record and record.get('confirmation_attempted')),
+                 'route_attempted':bool(record and record.get('final_route_attempted')),
                  'phase':record['phase'] if record else 'before_preparation','context':context})
         if record:
             record=store.update(record,record['phase'],last_error=str(exc)[:600])

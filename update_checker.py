@@ -25,6 +25,8 @@ class LatestRelease:
     asset_url: str = ""
     asset_digest: str = ""
     notes: str = ""
+    asset_size: int = 0
+    smb_path: Path | None = None
 
 
 
@@ -67,49 +69,22 @@ def fetch_latest_release(timeout_sec: int = 5) -> LatestRelease:
     return LatestRelease(tag=tag, html_url=html_url, checked_at=checked_at,
                          asset_url=str(zip_asset.get("browser_download_url") or ""),
                          asset_digest=str(zip_asset.get("digest") or ""),
+                         asset_size=int(zip_asset.get("size") or 0),
                          notes=data['body'][:100_000] if isinstance(data.get('body'), str) else '')
 
 
 def download_release_asset(release: LatestRelease, destination: Path, timeout_sec: int = 30,
                            progress=None, status=None, cancel_event=None) -> Path:
     """Descarga y extrae el ZIP de una release dentro de la caché local."""
-    if not release.asset_url:
+    if not release.asset_url and release.smb_path is None:
         raise RuntimeError("La release no incluye un paquete ZIP para Windows.")
     destination = Path(destination)
     if destination.exists():
         shutil.rmtree(destination)
     destination.mkdir(parents=True)
     archive = destination / "update.zip"
-    if cancel_event and cancel_event.is_set():
-        raise UpdateDownloadCancelled("Descarga cancelada.")
-    request = urllib.request.Request(release.asset_url, headers={"User-Agent": "MaximoDesktop"}, method="GET")
-    digest = hashlib.sha256()
-    with urllib.request.urlopen(request, timeout=timeout_sec) as response, archive.open("wb") as output:
-        total = int(response.headers.get("Content-Length") or 0)
-        downloaded = 0
-        while True:
-            if cancel_event and cancel_event.is_set():
-                raise UpdateDownloadCancelled("Descarga cancelada.")
-            chunk = response.read(1024 * 256)
-            if not chunk:
-                break
-            output.write(chunk)
-            digest.update(chunk)
-            downloaded += len(chunk)
-            if progress:
-                progress(downloaded, total)
-    if status:
-        status("Verificando la integridad SHA-256…")
-    if cancel_event and cancel_event.is_set():
-        raise UpdateDownloadCancelled("Descarga cancelada.")
-    expected = (release.asset_digest or "").strip().lower()
-    if not expected:
-        raise RuntimeError("GitHub no ha publicado un SHA-256 para el paquete.")
-    if expected.startswith("sha256:"):
-        expected = expected[7:]
-    actual = digest.hexdigest().lower()
-    if actual != expected:
-        raise RuntimeError("El SHA-256 del paquete no coincide con el publicado por GitHub.")
+    fetch_release_archive(release, archive, timeout_sec=timeout_sec, progress=progress,
+                          status=status, cancel_event=cancel_event)
     if status:
         status("Validando el contenido del paquete…")
     if cancel_event and cancel_event.is_set():
@@ -126,6 +101,50 @@ def download_release_asset(release: LatestRelease, destination: Path, timeout_se
     if len(executables) != 1:
         raise RuntimeError("El paquete no contiene una instalación válida de Maximo Desktop.")
     return executables[0].parent
+
+
+
+def fetch_release_archive(release: LatestRelease, archive: Path, timeout_sec: int = 30,
+                          progress=None, status=None, cancel_event=None):
+    """Copy the archive as a stream and validate its length and SHA-256."""
+    if cancel_event and cancel_event.is_set():
+        raise UpdateDownloadCancelled("Descarga cancelada.")
+    if release.smb_path is not None:
+        incoming = release.smb_path.open("rb")
+    else:
+        request = urllib.request.Request(release.asset_url, headers={"User-Agent": "MaximoDesktop"}, method="GET")
+        incoming = urllib.request.urlopen(request, timeout=timeout_sec)
+    digest = hashlib.sha256()
+    with incoming as response, archive.open("wb") as output:
+        total = release.asset_size or int(getattr(response, "headers", {}).get("Content-Length") or 0)
+        downloaded = 0
+        while True:
+            if cancel_event and cancel_event.is_set():
+                raise UpdateDownloadCancelled("Descarga cancelada.")
+            chunk = response.read(1024 * 256)
+            if not chunk:
+                break
+            downloaded += len(chunk)
+            if release.asset_size and downloaded > release.asset_size:
+                raise RuntimeError("El tamaño del paquete excede el publicado.")
+            output.write(chunk)
+            digest.update(chunk)
+            if progress:
+                progress(downloaded, total)
+    if release.asset_size and downloaded != release.asset_size:
+        raise RuntimeError("El tamaño del paquete no coincide con el publicado.")
+    if status:
+        status("Verificando la integridad SHA-256…")
+    if cancel_event and cancel_event.is_set():
+        raise UpdateDownloadCancelled("Descarga cancelada.")
+    expected = (release.asset_digest or "").strip().lower()
+    if not expected:
+        raise RuntimeError("GitHub no ha publicado un SHA-256 para el paquete.")
+    if expected.startswith("sha256:"):
+        expected = expected[7:]
+    actual = digest.hexdigest().lower()
+    if actual != expected:
+        raise RuntimeError("El SHA-256 del paquete no coincide con el publicado por GitHub.")
 
 
 def format_version_tag(tag: str) -> str:

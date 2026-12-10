@@ -46,3 +46,5 @@ class WarehouseJournal:
         self.stream.write(json.dumps(record, ensure_ascii=False) + '\n')
         self.stream.flush()
         os.fsync(self.stream.fileno())
+        from shared_diagnostics import diagnostics
+        diagnostics.journal(entry)

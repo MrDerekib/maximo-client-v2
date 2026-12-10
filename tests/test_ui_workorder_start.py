@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from config import AppConfig
 from tests.test_ui_app_updates import QApplication, MaximoDesktopWindow
-from PySide6.QtWidgets import QMainWindow
+from PySide6.QtWidgets import QLabel, QMainWindow
 from failure_catalog import default_selection
 
 
@@ -16,6 +16,8 @@ def settings_window():
             QMainWindow.__init__(self)
             self.cfg = AppConfig()
             self.status = Mock()
+            self.shared_cache_bar_label = QLabel(self)
+            self._shared_replica_sync_paths = None
             for name in ('schedule_auto_update', '_refresh_auto_update_summary', '_refresh_app_update_block',
                          '_refresh_reconciliation_summary', '_refresh_fault_description_summary',
                          '_update_fault_description_controls', '_refresh_priorities', 'refresh_table'):

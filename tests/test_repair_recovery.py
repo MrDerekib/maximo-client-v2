@@ -191,3 +191,21 @@ class RepairRecoveryUiTests(TestCase):
             self.assertTrue(d.progress_dialog.retry_button.isEnabled())
             self.assertIn('Pendiente de guardar en MD. Pulsa Revisar y reintentar para guardar el resultado.',
                           d.progress_dialog.message.text())
+
+    def test_recovered_discard_keeps_its_action_for_the_stamp_even_if_database_read_fails(self):
+        d = self.dialog()
+        p = plan('discard')
+        with temporary_directory() as folder:
+            store = RecoveryStore(Path(folder))
+            record = store.begin(p.item, 'technician_discard', IDENTITY, 'INPRG',
+                                 verified_status='CLOSE', reviewed_request=asdict(p))
+            d._worker = Mock(record=record)
+            with patch('technician_repair_ui.RecoveryStore', return_value=store), \
+                    patch.object(store, 'get', side_effect=OSError('Locked')), \
+                    patch('report_stamp.record_verified_discard') as remember, \
+                    patch('technician_repair_ui.apply_warehouse_status', return_value=True), \
+                    self.assertLogs(level='ERROR'):
+                d.recheck_ready(WarehouseResult(p.item, status='success', verified_status='CLOSE',
+                                                operation_id=record['operation_id']))
+            self.assertEqual(d._verified['action'], 'discard')
+            self.assertEqual(remember.call_args.args[0]['action'], 'discard')

@@ -1,5 +1,54 @@
 # Historial de cambios
 
+## 1.7.0 — Caché compartida y diagnóstico de equipos
+
+### Resumen
+
+En esta actualización nos centramos en reducir consultas repetidas a Maximo, compartir los cambios entre compañeros y facilitar el diagnóstico cuando algo falla.
+
+- **Caché compartida.** Los equipos coordinan quién descarga el listado y quién consulta cada OT. Comparten averías, información ampliada y los cambios de seguimiento que se verifican al terminar una operación.
+- **Histórico y respaldo.** Cada instalación aporta las OTs que solo tiene en su base local. Si la carpeta principal cae, MD usa la de respaldo y recupera los cambios antes de volver a la principal.
+- **Diagnóstico.** En Operaciones puedes ver el estado de los clientes. Desde el menú Maximo puedes reportar un problema con una descripción y capturas.
+- **Actualizaciones.** Si falla el acceso a GitHub, MD puede usar un paquete verificado desde la carpeta compartida.
+- **Técnico y Almacén.** Se simplifica la recuperación de lotes y de SAT externo. Se corrige el sello y la impresión en color de los partes de irreparables cuando el sello está activado.
+
+### Caché de red · Todos los roles
+
+- La configuración permite elegir la carpeta principal y su respaldo. La barra inferior indica cuál se usa y cuándo este equipo realiza la copia.
+- El listado, la conciliación y la información ampliada reutilizan los datos que ya están en la compartida. Los límites de cada instalación se aplican a las consultas pendientes a Maximo.
+- Los cambios de seguimiento verificados llegan a los demás equipos en pocos segundos. El histórico que aportan los clientes se integra aproximadamente cada cinco minutos.
+- La réplica periódica se realiza cada 15 minutos. Si se usa el respaldo durante una caída, sus cambios se incorporan antes del regreso a la principal.
+
+### Diagnóstico y actualizaciones
+
+- El estado de los clientes muestra versión, última actualización, carpeta activa y trabajo pendiente. Los informes automáticos agrupan fallos repetidos y guardan el paso y los códigos disponibles.
+- El usuario puede añadir una descripción y capturas desde «Reportar un problema». Si SMB no está disponible, los informes quedan en cola.
+- La carpeta de actualizaciones conserva una copia del ZIP oficial con manifiesto firmado y verificación SHA-256. GitHub sigue siendo el canal habitual de descarga.
+
+### Acceso a Maximo
+
+- Detecta la página de error de Radware durante el login y detiene el intento con
+  un mensaje de protección de acceso, sin esperar tres veces al formulario ni
+  confundir el fallo con credenciales incorrectas. No altera la protección del servicio.
+
+### Partes de irreparables
+
+- La impresión automática desde MD recibe directamente el desecho verificado, incluso si
+  no se ha podido guardar su evidencia local. La recuperación conserva el tipo de operación.
+- Al reimprimir una OT cerrada sin evidencia local, MD comprueba «Desechar equipo» en el
+  historial de Maximo. Aplica el sello y prepara el color solo con la opción del sello activada;
+  el estado CLOSE por sí solo no identifica un irreparable.
+
+### Operaciones · Técnico y Almacén
+
+- SAT externo de Técnico adopta una única acción «Revisar y reintentar», también desde
+  el historial. Comprueba los intentos pendientes y recupera las preparaciones seguras
+  en un formulario con los datos originales y nueva confirmación; conserva las OTs completadas.
+- Los lotes de ambos roles muestran solo los botones útiles en cada fase. Durante el
+  trabajo se ofrece «Abortar»; al terminar correctamente queda «Cerrar». Los fallos
+  muestran el paso y motivo, con acceso directo a la misma acción de recuperación.
+- Una consulta inicial fallida de SAT externo se puede volver a intentar desde esa ventana.
+
 ## 1.6.0 — SAT interno de Almacén y operaciones más fiables
 
 ### Resumen

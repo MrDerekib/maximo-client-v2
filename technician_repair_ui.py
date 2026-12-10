@@ -613,8 +613,19 @@ class RepairDialog(QDialog):
             self.progress_dialog.print_status.setText('')
             return
         if row.status=='success':
+            action = None
+            record = getattr(self._worker, 'record', None)
+            if not isinstance(record, dict) or record.get('operation_id') != row.operation_id:
+                try:
+                    record = RecoveryStore().get(self.item.ot)
+                except Exception:
+                    logging.exception('No se pudo recuperar el tipo de reparación para el parte')
+                    record = None
+            if (record and record['operation_id'] == row.operation_id
+                    and record['item']['ot'] == self.item.ot):
+                action = {'technician_discard': 'discard', 'technician_close': 'close'}.get(record['action'])
             self.finished_repair({'ot':self.item.ot,'status':row.verified_status,
-                                 'operation_id':row.operation_id,'print_report':False})
+                                 'action':action,'operation_id':row.operation_id,'print_report':False})
         else:self.failed(row.detail or 'El resultado continúa pendiente de verificar. No se ha repetido la acción.')
 
     def _repair_worker_finished(self):

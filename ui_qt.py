@@ -35,7 +35,7 @@ from themed_progress import ThemedProgressDialog as QProgressDialog
 from native_titlebar import NativeTitleBarStyler
 from typography import FONT_OPTIONS, normalize_font, apply_font
 from app_paths import APP_ROOT, BACKUP_DIR, CONFIG_PATH, DB_PATH, DEVELOPMENT_MODE, DOWNLOAD_DIR, PROGRAM_DIR, EDGE_PROFILE_DIR, EXPORT_DIR, LOG_DIR, PROFILES_PATH, UPDATE_CACHE_DIR, WAREHOUSE_DEVELOPMENT_MODE
-from config import AppConfig, DEFAULT_REPAIR_ORIGIN_PROJECTS, credentials_configured, load_config, save_config
+from config import AppConfig, DEFAULT_REPAIR_ORIGIN_PROJECTS, LAB_SHARED_CACHE_BACKUP, LAB_SHARED_CACHE_ROOT, credentials_configured, load_config, save_config, validate_shared_cache_root
 from appearance import (readable_color, profile_for, custom_legibility, normalize_custom_legibility, THEME_PALETTES, THEME_LABELS, _LIGHT_HEX_ROLES, PROFILES, effective_palette,
                         legibility_css, application_legibility_css, appearance_overrides, tracking_style, presence_style, component_css)
 from failure_catalog import resolve_selection
@@ -45,6 +45,7 @@ from warehouse_ui import WarehouseWindowMixin
 from task_priorities import coordinator, JobCounter, AUTOMATIC, MANUAL, HIGH
 from priority_notices import PriorityNotices
 from update_status import UpdateStatusBar
+from shared_diagnostics import DiagnosticLogHandler, FLUSH_SECONDS, HEARTBEAT_SECONDS, diagnostics
 from workorder_selection import WorkorderSelection, prepare_row_context_selection
 from db import (
     apply_started_workorder, apply_closed_repair, apply_warehouse_status,
@@ -54,11 +55,13 @@ from db import (
     enrichment_candidate_count, get_detailed_description, get_internal_sat_orders, inactive_tracking_candidate_count, init_db,
     replace_priority_snapshot, update_priority_expiration,
 )
-from maximo_client import REPAIR_REPORT_STATUSES, cleanup_edge_profile, open_ot, verify_credentials
+from login_guard import MaximoConnectionError, MaximoConnectionPaused, connection_health
+from maximo_client import EdgeHeadlessStartError, REPAIR_REPORT_STATUSES, background_edge_status, cleanup_edge_profile, open_ot, verify_credentials
 from updater import enrich_fault_descriptions, reconcile_inactive_tracking, run_update
 from search_filters import load_profiles, save_profiles
 from update_checker import UpdateDownloadCancelled, download_release_asset, fetch_latest_release, format_version_tag, is_newer
 from update_installer import distributed_executable, start_update
+from shared_release import PUBLISHER_KEY, publish_release, read_shared_release
 from managed_install_qt import ManagedInstallError, redirect_to_managed_install
 from priority_importer import read_priority_files
 from deep_links import parse_ot_uri, parse_ot_action, register_protocol_handler
@@ -80,6 +83,7 @@ logging.basicConfig(
     ),
     force=True,
 )
+logging.getLogger().addHandler(DiagnosticLogHandler())
 logging.getLogger("selenium").setLevel(logging.WARNING)
 logging.getLogger("urllib3").setLevel(logging.WARNING)
 logging.info("Maximo Desktop v%s iniciada. Datos: %s", version.APP_VERSION, APP_ROOT)
@@ -371,7 +375,7 @@ def show_activity_dialog(message: str, parent=None, theme_preference=None, profi
 
 class TaskSignals(QObject):
     completed = Signal(object)
-    failed = Signal(str)
+    failed = Signal(object)
     progress = Signal(int, int, str)
 
 
@@ -387,6 +391,12 @@ class BackgroundTask(QRunnable):
             result = (self.function(self.signals.progress.emit) if self.with_progress
                       else self.function())
             self.signals.completed.emit(result)
+        except EdgeHeadlessStartError as exc:
+            logging.warning("No pudo arrancar el Edge de segundo plano.", exc_info=True)
+            self.signals.failed.emit(exc)
+        except (MaximoConnectionError, MaximoConnectionPaused) as exc:
+            logging.warning("Acceso a Maximo: %s", exc)
+            self.signals.failed.emit(str(exc))
         except Exception as exc:  # El detalle completo queda en el log.
             logging.exception("Tarea de interfaz fallida")
             self.signals.failed.emit(str(exc))
@@ -786,6 +796,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
     close_finished = Signal()
     app_download_progress = Signal(int, int)
     app_download_status = Signal(str)
+    shared_replica_sync = Signal(object, bool)
     workorder_started = Signal(object)
     workorder_closed = Signal(object)
 
@@ -831,6 +842,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self.close_finished.connect(self._finish_close)
         self.app_download_progress.connect(self._set_app_download_progress)
         self.app_download_status.connect(self._set_app_download_status)
+        self._shared_replica_sync_paths = None
+        self.shared_replica_sync.connect(self._show_shared_replica_sync, Qt.ConnectionType.QueuedConnection)
         self.workorder_started.connect(self._workorder_started)
         self.workorder_closed.connect(self._workorder_closed)
         self._priority_coordinator = coordinator
@@ -895,6 +908,30 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self._priority_notices.event_received.connect(self.status.handle_job_event)
         self.status.showMessage("Listo para consultar la base local.")
         self.setStatusBar(self.status)
+        self.connection_status_label = QLabel()
+        self.status.addPermanentWidget(self.connection_status_label)
+        self.shared_cache_bar_label = QLabel()
+        self.status.addPermanentWidget(self.shared_cache_bar_label)
+        self.connection_timer = QTimer(self)
+        self.connection_timer.setInterval(1000)
+        self.connection_timer.timeout.connect(self._refresh_connection_status)
+        self.connection_timer.start()
+        self.shared_cache_timer = QTimer(self)
+        self.shared_cache_timer.setInterval(3000)
+        self.shared_cache_timer.timeout.connect(self._sync_shared_cache)
+        self.shared_cache_timer.start()
+        diagnostics.active = bool(self.cfg.shared_cache_root)
+        self.shared_diagnostics_timer = QTimer(self)
+        self.shared_diagnostics_timer.setInterval(FLUSH_SECONDS * 1000)
+        self.shared_diagnostics_timer.timeout.connect(self._sync_shared_diagnostics)
+        self.shared_diagnostics_timer.start()
+        QTimer.singleShot(0, self._sync_shared_diagnostics)
+        if not DEVELOPMENT_MODE:
+            self.release_check_timer = QTimer(self)
+            self.release_check_timer.setInterval(60 * 60 * 1000)
+            self.release_check_timer.timeout.connect(lambda: self.check_app_updates(automatic=True))
+            self.release_check_timer.start()
+        self._refresh_connection_status()
 
     def _build_sidebar(self):
         sidebar = QFrame(objectName="sidebar")
@@ -1020,6 +1057,12 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self.fault_run_action = maximo_menu.addAction('Completar información de OTs', self.start_priority_fault_descriptions)
         self.fault_cancel_action = maximo_menu.addAction('Cancelar lectura de información', self.cancel_fault_descriptions)
         self.fault_cancel_action.setEnabled(False)
+        maximo_menu.addSeparator()
+        report_action = maximo_menu.addAction('Reportar un problema', self.report_shared_problem)
+        report_action.setEnabled(bool(self.cfg.shared_cache_root))
+        maximo_menu.aboutToShow.connect(
+            lambda: report_action.setEnabled(bool(self.cfg.shared_cache_root))
+        )
 
         row.addStretch()
         self.settings_nav_button = QToolButton(objectName='navigationSettings')
@@ -1484,7 +1527,41 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         sync_form = QFormLayout(self.sync_card)
         sync_form.addRow('', self.auto_check)
         sync_form.addRow('Intervalo', self.interval_spin)
+        self.background_edge_combo = DecoratedComboBox()
+        self.background_edge_combo.addItem("Edge headless", "headless")
+        if os.name == "nt":
+            self.background_edge_combo.addItem("Headless con respaldo de escritorio separado", "fallback")
+            self.background_edge_combo.addItem("Edge en escritorio separado", "desktop")
+        self.background_edge_combo.setToolTip(
+            "El respaldo se usa si Edge headless falla al arrancar, antes de conectar con Maximo."
+        )
+        sync_form.addRow("Edge en segundo plano", self.background_edge_combo)
         sync_form.addRow('Estado', self.auto_update_summary)
+
+        self.shared_cache_card = QGroupBox("Caché compartida")
+        cache_form = QFormLayout(self.shared_cache_card)
+        self.shared_cache_path_edit = QLineEdit()
+        self.shared_cache_path_edit.setPlaceholderText("Ruta SMB del equipo")
+        self.shared_cache_backup_edit = QLineEdit()
+        self.shared_cache_backup_edit.setPlaceholderText("Ruta SMB alternativa (opcional)")
+        self.shared_cache_status = QLabel()
+        self.shared_cache_status.setWordWrap(True)
+        self.shared_cache_lab = QPushButton("Usar carpeta de Joan (jcamp)")
+        self.shared_cache_lab.setToolTip(f"Alojada en el equipo de Joan (jcamp). {LAB_SHARED_CACHE_ROOT}")
+        self.shared_cache_lab.clicked.connect(self._select_lab_cache)
+        self.shared_cache_test = QPushButton("Probar carpeta")
+        self.shared_cache_test.clicked.connect(self._test_shared_cache)
+        cache_actions = QHBoxLayout()
+        cache_actions.addWidget(self.shared_cache_lab)
+        cache_actions.addWidget(self.shared_cache_test)
+        cache_actions.addStretch()
+        cache_form.addRow("Carpeta de red", self.shared_cache_path_edit)
+        cache_form.addRow("Respaldo", self.shared_cache_backup_edit)
+        cache_form.addRow("", cache_actions)
+        cache_form.addRow("Estado", self.shared_cache_status)
+        cache_hint = QLabel("Déjala vacía para desactivar la caché. Los equipos deben compartir el mismo ámbito de OTs.")
+        cache_hint.setWordWrap(True)
+        cache_form.addRow(cache_hint)
 
         self.app_updates_card = QGroupBox("Actualizaciones de Maximo Desktop")
         update_form = QFormLayout(self.app_updates_card)
@@ -1772,7 +1849,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self._add_settings_tab('General',
             (self.access_card, self.app_updates_card), (self.appearance_card,))
         self._add_settings_tab('Datos y sincronización',
-            (self.sync_card, self.maintenance_card, self.paths_card),
+            (self.sync_card, self.shared_cache_card, self.maintenance_card, self.paths_card),
             (self.fault_descriptions_card, self.priorities_card))
         self._add_settings_tab('Técnico y extensión',
             (self.edge_extension_card,), (self.printing_card, self.technician_sat_card))
@@ -2442,7 +2519,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         if QMessageBox.question(self, "Eliminar registros", f"¿Eliminar todos los registros no activos?\n\nSe eliminarán de la base local.") == QMessageBox.Yes:
             deleted = delete_all_inactive_records(); self.refresh_table(); self._refresh_reconciliation_summary(); self.status.showMessage(f"{deleted} registros no activos eliminados.", 5000)
 
-    def _start_task(self, function, completed, failed=None, progress=None, coordinated=False):
+    def _start_task(self, function, completed, failed=None, progress=None, coordinated=False,
+                    edge_start_failed=None):
         """Mantiene viva la señal de Qt hasta que la tarea responde.
 
         QThreadPool conserva el QRunnable nativo, pero no necesariamente el
@@ -2465,10 +2543,12 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
 
         def on_failed(error):
             try:
-                if failed:
-                    failed(error)
+                if isinstance(error, EdgeHeadlessStartError) and edge_start_failed:
+                    edge_start_failed(error)
+                elif failed:
+                    failed(str(error))
                 elif not self._closing:
-                    QMessageBox.critical(self, "Error", error)
+                    QMessageBox.critical(self, "Error", str(error))
             finally:
                 self._running_tasks.discard(task)
                 if not self._running_tasks:
@@ -2491,7 +2571,290 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self.navigate_to(1)
         return False
 
+    def _select_lab_cache(self):
+        self.shared_cache_path_edit.setText(LAB_SHARED_CACHE_ROOT)
+        self.shared_cache_backup_edit.setText(LAB_SHARED_CACHE_BACKUP)
+        self._test_shared_cache()
+
+    def _test_shared_cache(self):
+        from shared_updater import open_cache
+        from tempfile import NamedTemporaryFile
+
+        try:
+            root, backup = self._shared_cache_paths()
+            if not root:
+                raise ValueError("Introduce primero la carpeta SMB.")
+        except ValueError as error:
+            self.shared_cache_status.setText(str(error))
+            return
+
+        def check():
+            for location in filter(None, (root, backup)):
+                cache = open_cache(location)
+                with NamedTemporaryFile(dir=cache.root, prefix=".md-acceso-", suffix=".tmp") as probe:
+                    probe.write(b"MD")
+                    probe.flush()
+
+        def completed(message):
+            self.shared_cache_lab.setEnabled(True)
+            self.shared_cache_test.setEnabled(True)
+            if (self.shared_cache_path_edit.text(), self.shared_cache_backup_edit.text()) == (root, backup):
+                self.shared_cache_status.setText(message)
+
+        self.shared_cache_path_edit.setText(root)
+        self.shared_cache_backup_edit.setText(backup)
+        self.shared_cache_status.setText("Comprobando carpeta…")
+        self.shared_cache_lab.setEnabled(False)
+        self.shared_cache_test.setEnabled(False)
+        self._start_task(check, lambda _: completed("Carpeta accesible. Guarda los cambios para usarla."),
+                         lambda error: completed(f"No se pudo usar la carpeta: {error}"))
+
+    def _shared_cache_paths(self):
+        primary = validate_shared_cache_root(self.shared_cache_path_edit.text())
+        backup = validate_shared_cache_root(self.shared_cache_backup_edit.text())
+        if backup and (not primary or Path(backup) == Path(primary)):
+            raise ValueError("El respaldo necesita una ruta distinta de la carpeta principal.")
+        return primary, backup
+
+    def _sync_shared_diagnostics(self):
+        if self._closing or not self.cfg.shared_cache_root or getattr(self, "_diagnostics_running", False):
+            return
+        roots = self.cfg.shared_cache_root, self.cfg.shared_cache_backup
+        now = time.monotonic()
+        heartbeat_due = now >= getattr(self, "_diagnostics_next_heartbeat", 0)
+        snapshot = None
+        if heartbeat_due:
+            result = getattr(self, "_shared_cache_bar_result", None)
+            if getattr(self, "_shared_replica_sync_paths", None):
+                cache_state = "Sincronizando respaldo"
+            elif not result:
+                cache_state = "Comprobando"
+            elif result[1]:
+                cache_state = "Sin conexión"
+            elif Path(result[2]) != Path(roots[0]):
+                cache_state = "Respaldo activo"
+            else:
+                cache_state = "Principal activa"
+            pause = connection_health.snapshot()
+            snapshot = {
+                "cache": cache_state,
+                "connection": pause.category if pause else "",
+                "last_update": getattr(self, "_diagnostic_last_update", None),
+                "edge": background_edge_status(self.cfg.background_edge_mode)[0],
+            }
+            include_fault = self.cfg.fault_descriptions_enabled
+            include_detail = self.cfg.detailed_descriptions_enabled
+
+        def run():
+            if snapshot is not None:
+                snapshot["pending"] = {
+                    "reconciliation": inactive_tracking_candidate_count(),
+                    "enrichment": enrichment_candidate_count(include_fault, include_detail),
+                }
+            return diagnostics.publish(roots, snapshot)
+
+        def completed(_pending):
+            self._diagnostics_running = False
+            if heartbeat_due and roots == (self.cfg.shared_cache_root, self.cfg.shared_cache_backup):
+                self._diagnostics_next_heartbeat = now + HEARTBEAT_SECONDS
+            dialog = getattr(self, "_shared_client_status", None)
+            if dialog is not None and dialog.isVisible():
+                dialog.reload()
+
+        def failed(_error):
+            self._diagnostics_running = False
+
+        self._diagnostics_running = True
+        self._start_task(run, completed, failed)
+
+    def open_shared_client_status(self):
+        from shared_diagnostics_ui import ClientStatusDialog
+        if not hasattr(self, "_shared_client_status"):
+            self._shared_client_status = ClientStatusDialog(self)
+        dialog = self._shared_client_status
+        dialog.show()
+        dialog.raise_()
+        dialog.reload()
+
+    def report_shared_problem(self):
+        from shared_diagnostics_ui import ReportProblemDialog
+        if self.cfg.shared_cache_root:
+            ReportProblemDialog(self).exec()
+
+    def _sync_shared_cache(self):
+        from shared_cache import CacheBusy, CacheUnavailable
+        from shared_history import sync_contributions, sync_local
+        from shared_updater import open_cache
+        from shared_workflow import sync_states
+
+        root = self.cfg.shared_cache_root
+        backup = self.cfg.shared_cache_backup
+        if self._closing or not root or getattr(self, "_shared_sync_pending", False):
+            return
+        now = time.monotonic()
+        self._shared_sync_pending = True
+        maintenance_due = now >= getattr(self, "_shared_next_maintenance", 0)
+
+        def synchronize():
+            cache = open_cache()
+            if maintenance_due and cache.route:
+                try:
+                    cache.route.maintain(
+                        lambda syncing: self.shared_replica_sync.emit((root, backup), syncing)
+                    )
+                except CacheBusy:
+                    pass
+                except (OSError, ValueError, KeyError) as error:
+                    logging.warning("No se pudo completar la réplica SMB: %s", error)
+                cache = open_cache()
+            active = str(cache.root)
+            import_due = (active != getattr(self, "_shared_history_root", None)
+                          or now >= getattr(self, "_shared_next_history", 0))
+            changed = sync_states(cache)
+            history = sync_local(cache.root) if import_due else {}
+            if import_due:
+                try:
+                    contributions = sync_contributions(cache)
+                    history = {key: history.get(key, 0) + contributions.get(key, 0)
+                               for key in ("inserted", "fields")}
+                except CacheBusy:
+                    pass
+            return changed, history, active, import_due
+
+        def completed(result):
+            self._shared_sync_pending = False
+            if self._closing or (root, backup) != (self.cfg.shared_cache_root, self.cfg.shared_cache_backup):
+                return
+            changed, history, active, import_due = result
+            self._shared_next_maintenance = now + 30 if maintenance_due else self._shared_next_maintenance
+            if import_due:
+                self._shared_history_root = active
+                self._shared_next_history = now + 300
+            self._shared_cache_bar_result = (root, "", active)
+            self._refresh_shared_cache_bar()
+            if (self.shared_cache_path_edit.text().strip() == root
+                    and self.shared_cache_backup_edit.text().strip() == backup
+                    and self.shared_cache_test.isEnabled()):
+                kind = "Respaldo activo" if Path(active) != Path(root) else "Principal activa"
+                self.shared_cache_status.setText(f"{kind} · {datetime.now().strftime('%H:%M:%S')}")
+            if changed or history.get("inserted") or history.get("fields"):
+                self.refresh_choices()
+                self.refresh_table()
+                self._refresh_reconciliation_summary()
+                self._refresh_fault_description_summary()
+
+        def run():
+            try:
+                return synchronize(), None
+            except CacheBusy:
+                return None, None
+            except (OSError, CacheUnavailable, ValueError, KeyError) as error:
+                return None, str(error)
+
+        def finished(outcome):
+            result, error = outcome
+            if result is not None:
+                completed(result)
+                return
+            self._shared_sync_pending = False
+            if error and not self._closing and (root, backup) == (self.cfg.shared_cache_root, self.cfg.shared_cache_backup):
+                self._shared_cache_bar_result = (root, error, root)
+                self._refresh_shared_cache_bar()
+                if self.shared_cache_path_edit.text().strip() == root:
+                    self.shared_cache_status.setText(f"Carpeta temporalmente no disponible. {error}")
+
+        self._start_task(run, finished, lambda error: finished((None, error)))
+
+    def _show_shared_replica_sync(self, paths, syncing):
+        if self._closing or paths != (self.cfg.shared_cache_root, self.cfg.shared_cache_backup):
+            return
+        self._shared_replica_sync_paths = paths if syncing else None
+        self._refresh_shared_cache_bar()
+
+    def _refresh_shared_cache_bar(self):
+        label = self.shared_cache_bar_label
+        root = self.cfg.shared_cache_root
+        label.setVisible(bool(root))
+        if not root:
+            return
+
+        result = getattr(self, "_shared_cache_bar_result", None)
+        if result is None or result[0] != root:
+            state, detail = "Comprobando", "Pendiente de comprobar el acceso a la carpeta."
+        elif result[1]:
+            state, detail = "Sin conexión", result[1]
+        else:
+            active = result[2] if len(result) > 2 else root
+            state = "Respaldo activo" if Path(active) != Path(root) else "Activa"
+            root = active
+            detail = "Carpeta disponible para compartir datos."
+        if self._shared_replica_sync_paths == (self.cfg.shared_cache_root, self.cfg.shared_cache_backup):
+            state = "Sincronizando respaldo…"
+            detail = "Este equipo tiene el turno de sincronización."
+        label.setText(f"Caché SMB · {state}")
+        label.setToolTip(f"{root}\n{detail}")
+
+    def _refresh_connection_status(self):
+        if self._closing:
+            return
+        pause = connection_health.snapshot()
+        method, fallback = background_edge_status(getattr(self.cfg, "background_edge_mode", "headless"))
+        label = "Edge · Escritorio separado" if method == "Escritorio separado" else method
+        detail = "Método de las tareas en segundo plano"
+        if fallback:
+            label += " (respaldo)"
+            detail = "Edge headless falló al arrancar y se abrió un escritorio separado."
+        if pause:
+            label += f" · En pausa: {pause.category}"
+            detail = pause.reason
+            if pause.retry_at is not None:
+                seconds = max(0, int(pause.retry_at - time.monotonic() + 0.999))
+                if self.cfg.auto_update_enabled:
+                    label += f" · {seconds // 60}:{seconds % 60:02d}"
+                    detail += " Próxima comprobación automática tras la espera."
+                else:
+                    detail += " Puedes actualizar manualmente tras la espera."
+            elif pause.category in ("credenciales", "bloqueo de acceso"):
+                detail += " Para reanudar, comprueba el acceso desde Configuración."
+        self.connection_status_label.setText(label)
+        self.connection_status_label.setToolTip(detail)
+        if hasattr(self, "shared_cache_bar_label"):
+            self._refresh_shared_cache_bar()
+        if (pause and pause.retry_due() and self.cfg.auto_update_enabled
+                and not self._list_update_pending and credentials_configured()
+                and getattr(self, "_shared_retry_at_seen", None) != pause.retry_at):
+            self._shared_retry_at_seen = pause.retry_at
+            self.update_now(automatic=True)
+
+    def _offer_edge_fallback(self, automatic):
+        if self._closing or self.cfg.background_edge_mode != "headless":
+            return
+        if automatic and getattr(self, "_edge_fallback_offered", False):
+            return
+        self._edge_fallback_offered = True
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle("Edge no pudo arrancar")
+        prompt.setText("Edge headless falló antes de conectar con Maximo.")
+        prompt.setInformativeText("Puedes activar el escritorio separado como respaldo y volver a intentar la actualización.")
+        enable = prompt.addButton("Activar respaldo y reintentar", QMessageBox.AcceptRole)
+        keep = prompt.addButton("Mantener solo headless", QMessageBox.RejectRole)
+        prompt.setDefaultButton(keep)
+        prompt.exec()
+        if prompt.clickedButton() is not enable:
+            return
+
+        self.cfg.background_edge_mode = "fallback"
+        self.background_edge_combo.setCurrentIndex(self.background_edge_combo.findData("fallback"))
+        save_config(self.cfg)
+        self.status.showMessage("Respaldo de Edge activado. Reintentando…")
+        QTimer.singleShot(0, self.update_now)
+
     def update_now(self, automatic=False):
+        pause = connection_health.snapshot()
+        if pause and not pause.retry_due() and not getattr(getattr(self, "cfg", None), "shared_cache_root", ""):
+            if not automatic:
+                self.status.showMessage(pause.reason, 10000)
+            return
         if getattr(self, '_list_update_pending', False):
             if not automatic and not self._closing:
                 QMessageBox.information(self, "Actualización", "Ya hay una actualización del listado en curso o pendiente de comenzar.")
@@ -2504,6 +2867,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             self.status.finish_progress()
             self.update_lock.release()
             new, changed = result
+            self._diagnostic_last_update = datetime.now().astimezone().isoformat()
+            diagnostics.observe({"event": "list_updated", "new": new, "updated": changed})
             self._refresh_reconciliation_summary()
             self._refresh_fault_description_summary()
             self.refresh_choices()
@@ -2524,19 +2889,30 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             set_list_update_busy(self,False)
             self.status.finish_progress()
             self.update_lock.release()
-            if not self._closing:
+            if isinstance(error, EdgeHeadlessStartError):
+                diagnostics.observe({"event": "list_failed", "reason": "edge_start"}, error=True)
+                self.status.showMessage(str(error))
+                self._offer_edge_fallback(automatic)
+                return
+            pause = connection_health.snapshot()
+            diagnostics.observe({"event": "list_failed", "reason": pause.category if pause else "update_failed"}, error=True)
+            if not self._closing and (not automatic or pause is None):
                 QMessageBox.critical(self, "Actualización", f"No se pudo actualizar:\n{error}")
-            self.status.showMessage("La actualización falló.")
+            self.status.showMessage(pause.reason if pause else "La actualización falló.")
         try:
             self._start_task(lambda progress: run_update(headless=True,
                 job_priority=AUTOMATIC if automatic else MANUAL, progress_callback=progress), done, failed,
-                progress=lambda _completed, _total, phase: self.status.update_progress(phase), coordinated=True)
+                progress=lambda _completed, _total, phase: self.status.update_progress(phase), coordinated=True, edge_start_failed=failed)
         except Exception as exc:
             if self._list_update_pending:failed(str(exc))
             else:raise
 
     def start_background_reconcile(self, sync_summary=None, after=None):
         if self._closing:
+            return
+        pause = connection_health.snapshot()
+        if pause and not self.cfg.shared_cache_root:
+            self.status.showMessage(pause.reason)
             return
         if not self.cfg.reconciliation_enabled:
             if after:
@@ -2641,6 +3017,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
     def start_background_fault_descriptions(self, sync_summary=None):
         """Enriquece en segundo plano solo las OT activas sin avería local."""
         if self._closing:
+            return
+        pause = connection_health.snapshot()
+        if pause and not self.cfg.shared_cache_root:
+            self.status.showMessage(pause.reason)
             return
         if self.fault_description_lock.locked():
             return
@@ -2913,7 +3293,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         state = workorder_status_label(final, include_code=True)
         self.status.showMessage(f'OT {ot} · {outcome} · {state}', 10000)
 
-    def open_repair_report(self, ot, action):
+    def open_repair_report(self, ot, action, *, verified_repair=None):
         if self._closing or not ot or not self._credentials_ready(): return
         label = "impresión" if action == "print" else "PDF"
         self.status.showMessage(f"Abriendo OT {ot} y preparando parte para {label}…")
@@ -2927,11 +3307,14 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             self.status.showMessage(f"OT {ot}: parte en preparación en Microsoft Edge.")
         def prepare_report():
             with coordinator.job(f"Preparar parte de OT {ot}", HIGH):
+                evidence = ({'verified_repair': dict(verified_repair)}
+                            if isinstance(verified_repair, dict) else {})
                 return open_ot(
                     ot, headless=False, report_action=action,
                     close_after_direct_print=close_after_direct_print,
                     on_workorder_started=self.workorder_started.emit,
                     on_workorder_closed=self.workorder_closed.emit,
+                    **evidence,
                 )
         self._start_task(prepare_report, done, coordinated=True)
 
@@ -3029,6 +3412,11 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
     def _load_config(self):
         self.user_edit.setText(self.cfg.username); self.password_edit.setText(self.cfg.password)
         self.auto_check.setChecked(self.cfg.auto_update_enabled); self.interval_spin.setValue(self.cfg.auto_update_interval_min)
+        self.shared_cache_path_edit.setText(self.cfg.shared_cache_root)
+        self.shared_cache_backup_edit.setText(self.cfg.shared_cache_backup)
+        self.shared_cache_status.setText("Pendiente de comprobar" if self.cfg.shared_cache_root else "Desactivada")
+        mode_index = self.background_edge_combo.findData(self.cfg.background_edge_mode)
+        self.background_edge_combo.setCurrentIndex(max(0, mode_index))
         self.reconcile_check.setChecked(self.cfg.reconciliation_enabled); self.batch_spin.setValue(self.cfg.reconciliation_batch_size)
         self.fault_descriptions_check.setChecked(self.cfg.fault_descriptions_enabled)
         self.detailed_descriptions_check.setChecked(self.cfg.detailed_descriptions_enabled)
@@ -3107,6 +3495,9 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             or self.password_edit.text() != self.cfg.password
             or self.auto_check.isChecked() != self.cfg.auto_update_enabled
             or self.interval_spin.value() != self.cfg.auto_update_interval_min
+            or self.background_edge_combo.currentData() != self.cfg.background_edge_mode
+            or self.shared_cache_path_edit.text().strip() != self.cfg.shared_cache_root
+            or self.shared_cache_backup_edit.text().strip() != self.cfg.shared_cache_backup
             or self.reconcile_check.isChecked() != self.cfg.reconciliation_enabled
             or self.batch_spin.value() != self.cfg.reconciliation_batch_size
             or self.fault_descriptions_check.isChecked() != self.cfg.fault_descriptions_enabled
@@ -3138,6 +3529,11 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         )
 
     def save_settings(self, show_feedback=True):
+        try:
+            cache_root, cache_backup = self._shared_cache_paths()
+        except ValueError as error:
+            QMessageBox.warning(self, "Caché compartida", str(error))
+            return False
         start_mode = self.workorder_start_mode_combo.currentData()
         start_selection = self.workorder_failure_picker.selection()
         if self.workorder_start_check.isChecked():
@@ -3150,6 +3546,21 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                 QMessageBox.warning(self, "Anomalías al iniciar OT", str(exc))
                 return False
         self.cfg.username = self.user_edit.text().strip(); self.cfg.password = self.password_edit.text(); self.cfg.auto_update_enabled = self.auto_check.isChecked(); self.cfg.auto_update_interval_min = self.interval_spin.value(); self.cfg.reconciliation_enabled = self.reconcile_check.isChecked(); self.cfg.reconciliation_batch_size = self.batch_spin.value()
+        self.cfg.background_edge_mode = self.background_edge_combo.currentData()
+        if self.cfg.shared_cache_root != cache_root:
+            self.shared_cache_status.setText("Pendiente de comprobar" if cache_root else "Desactivada")
+        if (self.cfg.shared_cache_root, self.cfg.shared_cache_backup) != (cache_root, cache_backup):
+            self._shared_next_maintenance = self._shared_next_history = 0
+            self._shared_cache_bar_result = None
+            self._shared_replica_sync_paths = None
+            self._diagnostics_next_heartbeat = 0
+            QTimer.singleShot(0, self._sync_shared_diagnostics)
+        diagnostics.active = bool(cache_root)
+        self.cfg.shared_cache_root = cache_root
+        self.cfg.shared_cache_backup = cache_backup
+        self.shared_cache_path_edit.setText(cache_root)
+        self.shared_cache_backup_edit.setText(cache_backup)
+        self._refresh_shared_cache_bar()
         self.cfg.fault_descriptions_enabled = self.fault_descriptions_check.isChecked()
         self.cfg.detailed_descriptions_enabled = self.detailed_descriptions_check.isChecked()
         self.cfg.repair_extension_enabled = self.repair_extension_check.isChecked()
@@ -3266,7 +3677,33 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             except Exception as exc:
                 last_error = exc
                 logging.warning("Comprobación de versión UI falló en intento %d/3: %s", attempt, exc)
+        config = getattr(self, "cfg", None)
+        roots = getattr(config, "shared_cache_root", ""), getattr(config, "shared_cache_backup", "")
+        shared = read_shared_release(roots)
+        if shared is not None:
+            return shared
         raise RuntimeError(f"No se pudo consultar GitHub: {last_error}")
+
+    def _publish_background_release(self, latest):
+        if DEVELOPMENT_MODE or not PUBLISHER_KEY.is_file() or getattr(self, "_release_mirror_pending", False):
+            return
+        roots = getattr(self.cfg, "shared_cache_root", ""), getattr(self.cfg, "shared_cache_backup", "")
+        if not roots[0] or not latest.asset_digest:
+            return
+        self._release_mirror_pending = True
+        cancel = threading.Event()
+        self._release_mirror_cancel = cancel
+
+        def done(published):
+            self._release_mirror_pending = False
+            if published:
+                logging.info("Actualización %s publicada en %d carpetas SMB.", latest.tag, len(published))
+
+        def failed(error):
+            self._release_mirror_pending = False
+            logging.warning("No se pudo actualizar la copia SMB de la release: %s", error)
+
+        self._start_task(lambda: publish_release(latest, roots, cancel_event=cancel), done, failed)
 
     def _refresh_app_update_block(self, message=""):
         """Refresca el estado persistido de versiones sin depender de la red."""
@@ -3298,7 +3735,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         elif newer and not installable:
             state = f"Hay una versión publicada: {format_version_tag(tag)}. El paquete verificable aún no está disponible."
         elif newer:
-            state = f"Hay una actualización disponible: {format_version_tag(tag)}."
+            channel = " desde la carpeta compartida" if self._latest_release.smb_path is not None else ""
+            state = f"Hay una actualización disponible{channel}: {format_version_tag(tag)}."
         elif tag:
             state = "La aplicación está actualizada."
         else:
@@ -3317,6 +3755,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         def done(latest):
             self._app_update_checking = False
             self._latest_release = latest
+            MaximoDesktopWindow._publish_background_release(self, latest)
             self.cfg.latest_release_tag = latest.tag
             self.cfg.latest_release_url = latest.html_url
             self.cfg.latest_release_checked_at = latest.checked_at
@@ -3339,9 +3778,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             )
             if should_prompt:
                 self._prompted_release_tags.add(latest.tag)
+                channel = " desde la carpeta compartida" if latest.smb_path is not None else ""
                 answer = QMessageBox.question(
                     self, "Actualización disponible",
-                    f"Está disponible Maximo Desktop {format_version_tag(latest.tag)}.\n\n"
+                    f"Está disponible Maximo Desktop {format_version_tag(latest.tag)}{channel}.\n\n"
                     "¿Descargarla, instalarla y reiniciar la aplicación ahora?",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
                 )
@@ -3358,7 +3798,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
 
         def failed(error):
             self._app_update_checking = False
-            detail = "No se pudo comprobar GitHub. Reinténtalo cuando haya conexión."
+            detail = "No se pudo comprobar GitHub ni encontrar una actualización verificable en SMB."
             self._refresh_app_update_block(detail)
             logging.warning("Comprobación de versión UI no completada: %s", error)
             if not automatic and not self._closing:
@@ -3413,6 +3853,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self.app_download_dialog = dialog
         dialog.show()
         destination = UPDATE_CACHE_DIR / "qt-release"
+        roots = self.cfg.shared_cache_root, self.cfg.shared_cache_backup
 
         def download():
             last_error = None
@@ -3431,6 +3872,13 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                     logging.warning("Descarga de actualización: intento %d/3 falló: %s", attempt + 1, exc)
                     if attempt < 2 and self._app_update_cancel.wait(attempt + 1):
                         raise UpdateDownloadCancelled("Descarga cancelada.")
+            shared = read_shared_release(roots, expected=latest, exclude=latest.smb_path)
+            if shared is not None:
+                self.app_download_status.emit("Recuperando la actualización desde la carpeta compartida…")
+                return download_release_asset(
+                    shared, destination, progress=self.app_download_progress.emit,
+                    status=self.app_download_status.emit, cancel_event=self._app_update_cancel,
+                )
             raise RuntimeError(f"No se pudo descargar la actualización: {last_error}")
 
         def done(source):
@@ -3482,6 +3930,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             self.test_button.setEnabled(True)
             self.cfg.username, self.cfg.password = user, password
             save_config(self.cfg)
+            connection_health.resumed()
             logging.info("Credenciales UI verificadas y guardadas.")
             self.status.showMessage("Credenciales verificadas y guardadas.")
             if self._closing:
@@ -3554,6 +4003,9 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             notices.close()
         self.enrichment_cancel_event.set()
         self._app_update_cancel.set()
+        release_mirror_cancel = getattr(self, "_release_mirror_cancel", None)
+        if release_mirror_cancel is not None:
+            release_mirror_cancel.set()
         self._save_window_state()
         self.auto_timer.stop()
         self.close_dialog = QProgressDialog("Preparando cierre ordenado…", None, 0, 0, self)

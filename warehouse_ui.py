@@ -11,7 +11,7 @@ from PySide6.QtCore import QEvent, QFileSystemWatcher, QThread, QTimer, Qt, Sign
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel,
-    QProgressBar, QPushButton, QStyle, QTableWidget, QTableWidgetItem, QVBoxLayout, QMessageBox, QLineEdit, QInputDialog, QComboBox,
+    QProgressBar, QPushButton, QStyle, QTableWidget, QTableWidgetItem, QVBoxLayout, QMessageBox, QLineEdit, QComboBox,
 )
 
 from app_paths import LOG_DIR
@@ -116,13 +116,13 @@ class WarehouseThread(QThread):
                             journal({'event':'local_status_error','ot':result.item.ot,'action':self.action,
                                      'error_type':type(exc).__name__,'message':sanitize(str(exc)),
                                      'operation_id':result.operation_id})
-                            recovery_label=('Revisar y reintentar' if ACTIONS[self.action].role=='warehouse' else 'Reverificar')
+                            recovery_label='Revisar y reintentar'
                             result = replace(result, local_status_saved=False, detail=result.detail +
                                 f' Verificada en Maximo; pendiente de guardar en la copia local de MD. Usa {recovery_label} para reintentar solo el guardado.')
                     recorded[index] = result
                     self.progress.emit(index, result)
                 options = dict(stop=self.stop_requested, journal=journal, recovery_store=store,
-                               job_label=(('Revisar y reintentar: ' if self.resume_warehouse else 'Reverificar: ')
+                               job_label=('Revisar y reintentar: '
                                           if self.recoveries is not None else '')+ACTIONS[self.action].label,
                                job_waiting=self.waiting.emit, job_cancel_event=self.stop_requested)
                 if self.recoveries is None:
@@ -183,7 +183,8 @@ class WarehouseBatchDialog(QDialog):
         if recovery_only and ACTIONS[action].role == 'warehouse':
             banner.setText('Se consultará Maximo y se continuará solo con los pasos seguros, usando los datos originales del intento.')
         elif recovery_only:
-            banner.setText('Solo se consultarán resultados pendientes o se reintentará su guardado local. La reverificación no ejecuta Enrutar ni Aceptar. Las preparaciones incompletas pueden reintentarse desde un formulario con nueva confirmación.')
+            banner.setText('Se comprobará el resultado en Maximo. Si el envío no llegó a intentarse, '
+                           'se recuperarán los datos para revisarlos antes de continuar. No se repetirán envíos inciertos.')
         banner.setWordWrap(True)
         banner.setObjectName('filterHint')
         layout.addWidget(banner)
@@ -258,31 +259,25 @@ class WarehouseBatchDialog(QDialog):
         if not recovery_only and action == 'receive_sat_internal':
             self.sat_laboratory_combo.currentIndexChanged.connect(self._update_confirmation_summary)
         buttons = QHBoxLayout()
-        warehouse_recovery = recovery_only and ACTIONS[action].role == 'warehouse'
-        self.start_button = QPushButton('Revisar y reintentar' if warehouse_recovery else
-            'Reverificar (solo consulta)' if recovery_only else 'Revisar y ejecutar…', objectName='primary')
-        warehouse_action = ACTIONS[action].role == 'warehouse'
-        self.recheck_button = QPushButton('Revisar y reintentar' if warehouse_action else 'Reverificar pendientes')
+        self.start_button = QPushButton('Revisar y reintentar' if recovery_only else
+            'Revisar y ejecutar…', objectName='primary')
+        self.recheck_button = QPushButton('Revisar y reintentar', objectName='primary')
         self.recheck_button.setEnabled(False)
-        self.recheck_button.clicked.connect(self.start_recovery if warehouse_action else self.start_reverification)
-        self.recheck_button.setVisible(not warehouse_action)
-        self.recovery_button = self.recheck_button if warehouse_action else None
-        self.retry_button = QPushButton('Reintentar preparación…')
-        self.retry_button.setVisible(action=='technician_sat_external')
-        if recovery_only and ACTIONS[action].role == 'warehouse':
-            self.retry_button.setVisible(False)
-        self.retry_button.clicked.connect(self.start_preparation_retry)
+        self.recheck_button.clicked.connect(self.start_recovery)
+        self.recheck_button.hide()
+        self.recovery_button = self.recheck_button
         self._retry_dialogs = []
-        self._refresh_retry_button()
-        self.stop_button = QPushButton('Detener después de esta OT')
+        self._technician_recovery_active = False
+        self.stop_button = QPushButton('Abortar')
+        self.stop_button.setToolTip('Detiene el lote después de terminar la OT actual; no deshace las OTs ya enviadas.')
         self.stop_button.setEnabled(False)
-        self.stop_button.setVisible(not warehouse_action)
+        self.stop_button.hide()
         self.close_button = QPushButton('Cerrar')
         self.start_button.clicked.connect(self.start_operation)
         self.stop_button.clicked.connect(self.request_stop)
         self.close_button.clicked.connect(self.close)
         buttons.addStretch()
-        for button in (self.retry_button, self.recheck_button, self.stop_button, self.close_button, self.start_button):
+        for button in (self.recheck_button, self.stop_button, self.close_button, self.start_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         if recovery_only:
@@ -334,10 +329,7 @@ class WarehouseBatchDialog(QDialog):
         if self._has_started or self.is_running():
             return
         if self.recovery_only:
-            if ACTIONS[self.action].role == 'warehouse':
-                self.start_recovery()
-            else:
-                self.start_reverification()
+            self.start_recovery()
             return
         if self.action == 'receive_sat_internal':
             self.sat_laboratory = self.sat_laboratory_combo.currentData() or ''
@@ -364,33 +356,49 @@ class WarehouseBatchDialog(QDialog):
         if not self._has_started and self.action == 'receive_sat_internal':
             self.summary.setText(self._confirmation_text())
 
-    def _retry_records(self):
-        return [record for record in RecoveryStore(self.report_folder).pending()
-                if record['item']['ot'] in {item.ot for item in self.items}
-                and preparation_retry_allowed(record)]
-
-    def _refresh_retry_button(self):
-        try:self.retry_button.setEnabled(self.action=='technician_sat_external' and bool(self._retry_records()))
-        except Exception:self.retry_button.setEnabled(False)
+    def _technician_retry_data(self):
+        """Only reopen preparations known not to have reached a final route."""
+        pending = {r['item']['ot']: r for r in RecoveryStore(self.report_folder).pending()}
+        plans = {p.item.ot: p for p in (getattr(self, 'technician_plans', None) or ())}
+        items, records = [], []
+        for result in self.results:
+            if result.status in ('success', 'already_done') and result.local_status_saved is not False:
+                continue
+            record = pending.get(result.item.ot)
+            if record is not None:
+                if record['action'] == self.action and preparation_retry_allowed(record):
+                    items.append(recovery_item(record))
+                    records.append(record)
+            elif (result.status in ('failed', 'stopped', 'pending') and not result.operation_id
+                  and result.item.ot in plans):
+                # The batch stopped before creating an operation record for this OT.
+                items.append(result.item)
+        return items, records, plans
 
     def start_preparation_retry(self):
         if self.is_running() or any(dialog.is_running() for dialog in self._retry_dialogs):return
         try:
-            records=self._retry_records()
-            if not records:
-                self._refresh_retry_button()
-                QMessageBox.information(self,'Reintentar preparación','No hay preparaciones que puedan reintentarse sin riesgo de repetir un envío.')
+            items, records, plans = self._technician_retry_data()
+            if not items:
+                QMessageBox.information(self,'Revisar y reintentar',
+                    'No hay preparaciones seguras que continuar. Revisa la información del resultado; '
+                    'no se repetirá un envío que ya pudo confirmarse.')
                 return
-            record=records[0]
-            if len(records)>1:
-                ot,ok=QInputDialog.getItem(self,'Reintentar preparación','OT que quieres revisar:',
-                    [r['item']['ot'] for r in records],0,False)
-                if not ok:return
-                record=next(r for r in records if r['item']['ot']==ot)
             from technician_sat_ui import TechnicianSatDialog
             selection=getattr(getattr(self.parent(),'cfg',None),'workorder_start_selection',None)
-            dialog=TechnicianSatDialog([recovery_item(record)],self.open_ot,self.parent(),
-                selection=selection,report_folder=self.report_folder,retry_records=[record])
+            if records:
+                selection=(records[0].get('reviewed_request') or {}).get('anomaly_selection',selection)
+            elif plans:
+                selection=plans[items[0].ot].anomaly_selection
+            dialog=TechnicianSatDialog(items,self.open_ot,self.parent(),
+                selection=selection,report_folder=self.report_folder,retry_records=records)
+            restored = {r['item']['ot'] for r in records}
+            for item in items:
+                if item.ot in restored:
+                    continue
+                plan = plans[item.ot]
+                for key in ('duration', 'incident', 'reason'):
+                    dialog.inputs[item.ot][key].setText(getattr(plan,key))
             def updated(ot,status):
                 self.record_updated.emit(ot,status)
                 for index,result in enumerate(self.results):
@@ -403,18 +411,7 @@ class WarehouseBatchDialog(QDialog):
             self._retry_dialogs.append(dialog)
             dialog.show()
         except Exception as exc:
-            QMessageBox.warning(self,'Reintentar preparación',str(exc))
-
-    def start_reverification(self):
-        if self.is_running(): return
-        try:
-            records = [r for r in RecoveryStore(self.report_folder).pending()
-                       if r['action'] == self.action and r['item']['ot'] in {i.ot for i in self.items}]
-        except Exception as exc:
-            QMessageBox.warning(self, 'Recuperación', str(exc)); return
-        if not records:
-            QMessageBox.information(self, 'Recuperación', 'No hay operaciones pendientes de este lote.'); return
-        self._launch_worker(records)
+            QMessageBox.warning(self,'Revisar y reintentar',str(exc))
 
     def _recovery_candidates(self):
         records = [r for r in RecoveryStore(self.report_folder).pending()
@@ -436,7 +433,21 @@ class WarehouseBatchDialog(QDialog):
         if self.is_running():
             return
         if ACTIONS[self.action].role != 'warehouse':
-            self.start_reverification()
+            if any(dialog.is_running() or dialog.isVisible() for dialog in self._retry_dialogs):
+                for dialog in self._retry_dialogs:
+                    if dialog.isVisible():
+                        dialog.raise_();dialog.activateWindow()
+                return
+            try:
+                records = self._recovery_candidates()
+                if records:
+                    self._technician_recovery_active = True
+                    self._launch_worker(records)
+                else:
+                    self.start_preparation_retry()
+            except Exception as exc:
+                self._technician_recovery_active = False
+                QMessageBox.warning(self, 'Revisar y reintentar', str(exc))
             return
         try:
             records = self._recovery_candidates()
@@ -462,17 +473,16 @@ class WarehouseBatchDialog(QDialog):
     def _launch_worker(self, recoveries=None, *, resume_warehouse=False):
         lock = getattr(self.parent(), 'update_lock', None)
         if lock is not None and not lock.acquire(False):
+            self._technician_recovery_active = False
             QMessageBox.information(self, 'Almacén', 'Hay otra tarea de Maximo en curso. Inténtalo al terminar.')
             return
         self._has_started = True
         self._stop_requested_by_user = False
         self.start_button.setEnabled(False)
-        self.start_button.setText('Revisando el proceso…' if resume_warehouse else
-                                 'Reverificando…' if recoveries is not None else 'Proceso en curso')
+        self.start_button.hide()
         self.recheck_button.setEnabled(False)
-        if ACTIONS[self.action].role == 'warehouse':
-            self.recheck_button.hide()
-        self.retry_button.setEnabled(False)
+        self.recheck_button.hide()
+        self.close_button.hide()
         details = {ot: entry.text().strip() for ot, entry in self.details_inputs.items()}
         for entry in self.details_inputs.values():
             entry.setEnabled(False)
@@ -507,16 +517,27 @@ class WarehouseBatchDialog(QDialog):
 
     def _on_worker_finished(self):
         self.stop_button.setEnabled(False)
-        if ACTIONS[self.action].role != 'warehouse' or self.is_running():
+        if self.is_running():
             return
         self.stop_button.hide()
+        self.close_button.show()
         if not self.isVisible() or getattr(self,'_stop_requested_by_user',False):
+            self._technician_recovery_active = False
+            return
+        if self._technician_recovery_active:
+            self._technician_recovery_active = False
+            try:
+                items, _records, _plans = self._technician_retry_data()
+                if items:
+                    self.start_preparation_retry()
+            except Exception as exc:
+                QMessageBox.warning(self, 'Revisar y reintentar', str(exc))
             return
         failed=[r for r in self.results if r.status in ('failed','uncertain') or r.local_status_saved is False]
         if not failed:
             return
         prompt=QMessageBox(self)
-        prompt.setWindowTitle('Operación de Almacén interrumpida')
+        prompt.setWindowTitle('Operación interrumpida')
         prompt.setIcon(QMessageBox.Warning)
         prompt.setTextFormat(Qt.PlainText)
         prompt.setText(f'{len(failed)} OT necesitan revisión.')
@@ -556,30 +577,26 @@ class WarehouseBatchDialog(QDialog):
     def _completed(self, results):
         self.results = list(results)
         counts = Counter(result.status for result in results)
-        self.current_step.setText('Proceso finalizado. Revisa el resultado de cada OT.')
+        outstanding = sum(r.status not in ('success', 'already_done') or r.local_status_saved is False
+                          for r in results)
+        self.current_step.setText(f'{outstanding} OT pendientes de resolver. Revisa el resultado y pulsa «Revisar y reintentar».'
+                                 if outstanding else 'Proceso finalizado. Todas las OTs están verificadas y guardadas en MD.')
         count=results[0].completed_steps if len(results)==1 else 0
         self.steps.setText(' → '.join(('✓ ' if i<count else '')+step for i,step in enumerate(STEPS)))
-        self._refresh_retry_button()
         local_pending = sum(r.local_status_saved is False for r in results)
         self.summary.setText(f'{counts["success"]} verificadas · {counts["already_done"]} ya completadas · {counts["failed"]} fallidas · '
                              f'{counts["uncertain"]} pendientes de verificar · {local_pending} guardados pendientes · {counts["stopped"]} sin procesar.')
-        try:
-            self.recheck_button.setEnabled(any(r['action']==self.action and r['item']['ot'] in {i.ot for i in self.items}
-                for r in RecoveryStore(self.report_folder).pending()))
-        except Exception:
-            log_exception('No se pudo leer la recuperación pendiente')
         self.stop_button.setEnabled(False)
-        self.start_button.setText('Proceso finalizado')
-        if ACTIONS[self.action].role == 'warehouse':
-            self.start_button.hide()
-            self.stop_button.hide()
-            try:
-                available=self._has_recovery_candidates()
-            except Exception:
-                available=False
-                log_exception('No se pudo comprobar la recuperación de Almacén')
-            self.recheck_button.setEnabled(available)
-            self.recheck_button.setVisible(available)
+        self.start_button.hide()
+        self.stop_button.hide()
+        self.close_button.show()
+        try:
+            available=self._has_recovery_candidates()
+        except Exception:
+            available=bool(outstanding)
+            log_exception('No se pudo comprobar la recuperación del lote')
+        self.recheck_button.setEnabled(available)
+        self.recheck_button.setVisible(available)
         self.report_path = self.report_folder / f'{self.batch_id}-result.json'
         diagnostic = self._worker.journal_path if self._worker is not None else self.report_folder / (self.batch_id+'-events.jsonl')
         self.summary.setToolTip(f'Reporte: {self.report_path}\nDiagnóstico: {diagnostic}')
@@ -826,7 +843,8 @@ class WarehouseWindowMixin:
             from technician_repair_ui import RepairDialog
             dialog = RepairDialog(item, self.cfg.workorder_start_selection, self, autoload=False,
                                   default_action='discard' if action == 'technician_discard' else 'close')
-            dialog.print_requested.connect(lambda number: self.open_repair_report(number, 'print'))
+            dialog.print_requested.connect(lambda number: self.open_repair_report(
+                number, 'print', verified_repair=dialog._verified))
             dialog.repair_verified.connect(self.workorder_closed.emit)
             self._warehouse_dialogs = [*dialogs, dialog]
             dialog.open_saved_recovery(record)
@@ -835,12 +853,7 @@ class WarehouseWindowMixin:
         dialog.record_updated.connect(self.warehouse_row_updated)
         self._warehouse_dialogs = [*dialogs, dialog]
         dialog.show()
-        if ACTIONS[action].role == 'warehouse':
-            dialog.start_recovery()
-        elif preparation_retry_allowed(record):
-            dialog.start_preparation_retry()
-        else:
-            dialog.start_reverification()
+        dialog.start_recovery()
 
     def offer_warehouse_recovery(self):
         self._check_closed_recoveries()
@@ -931,7 +944,8 @@ class WarehouseWindowMixin:
         if active:active.show();active.raise_();return
         from technician_repair_ui import RepairDialog
         dialog=RepairDialog(item,self.cfg.workorder_start_selection,self,default_action=default_action)
-        dialog.print_requested.connect(lambda ot:self.open_repair_report(ot,'print'))
+        dialog.print_requested.connect(lambda ot:self.open_repair_report(
+            ot,'print',verified_repair=dialog._verified))
         dialog.repair_verified.connect(self.workorder_closed.emit)
         self._warehouse_dialogs=[*dialogs,dialog];dialog.show()
 

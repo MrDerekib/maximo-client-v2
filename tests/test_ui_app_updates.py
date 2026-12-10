@@ -122,6 +122,46 @@ class AppUpdateFlowTests(TestCase):
             start_background_reconcile=Mock(),
         )
 
+    def test_status_shows_headless_and_defers_or_runs_the_retry(self):
+        from login_guard import ConnectionPause
+        window = SimpleNamespace(_closing=False, _list_update_pending=False,
+                                 cfg=SimpleNamespace(auto_update_enabled=True),
+                                 connection_status_label=Mock(), update_now=Mock())
+        with patch("ui_qt.time.monotonic", return_value=100), patch("login_guard.monotonic", return_value=100), \
+             patch("ui_qt.credentials_configured", return_value=True), \
+             patch("ui_qt.connection_health.snapshot") as snapshot:
+            snapshot.return_value = ConnectionPause("Error de red", "conexión de red", 130)
+            MaximoDesktopWindow._refresh_connection_status(window)
+            text = window.connection_status_label.setText.call_args.args[0]
+            self.assertIn("Edge headless", text)
+            self.assertIn("0:30", text)
+            window.update_now.assert_not_called()
+            snapshot.return_value = ConnectionPause("Error de red", "conexión de red", 99)
+            MaximoDesktopWindow._refresh_connection_status(window)
+            window.update_now.assert_called_once_with(automatic=True)
+
+    def test_headless_start_offer_saves_and_retries_only_on_acceptance(self):
+        window = SimpleNamespace(_closing=False, cfg=SimpleNamespace(background_edge_mode="headless"),
+                                 background_edge_combo=Mock(), status=Mock(), update_now=Mock())
+        with patch("ui_qt.QMessageBox") as dialog, \
+             patch("ui_qt.save_config") as save, patch("ui_qt.QTimer.singleShot") as schedule:
+            prompt = dialog.return_value
+            enable, keep = object(), object()
+            prompt.addButton.side_effect = [enable, keep, enable, keep]
+            prompt.clickedButton.return_value = keep
+            MaximoDesktopWindow._offer_edge_fallback(window, automatic=True)
+            self.assertEqual(window.cfg.background_edge_mode, "headless")
+            save.assert_not_called()
+            schedule.assert_not_called()
+            MaximoDesktopWindow._offer_edge_fallback(window, automatic=True)
+            dialog.assert_called_once()
+
+            prompt.clickedButton.return_value = enable
+            MaximoDesktopWindow._offer_edge_fallback(window, automatic=False)
+            self.assertEqual(window.cfg.background_edge_mode, "fallback")
+            save.assert_called_once_with(window.cfg)
+            schedule.assert_called_once_with(0, window.update_now)
+
     def test_running_update_blocks_another_worker(self):
         window = self.update_window()
         window.update_lock.acquire()

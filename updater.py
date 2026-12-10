@@ -1,3 +1,4 @@
+from login_guard import MaximoConnectionError, check_login_access, monitor_read, network_error
 from task_priorities import coordinator, scheduled, AUTOMATIC, MANUAL, ReadYield
 from selenium.common.exceptions import WebDriverException
 # updater.py
@@ -83,15 +84,18 @@ def _download_export_once(headless, download_root, attempt, progress_callback=No
             logging.info("Descarga XLS: intento %d/2 cerrado y limpiado.", attempt)
 
 
-@scheduled("Actualizar listado de Maximo", MANUAL)
-def run_update(headless=True, progress_callback=None):
+@monitor_read(probe=True)
+def _download_listing(headless, progress_callback, shared=False):
+    from shared_cache import utc_now
     started = time.monotonic()
     try:
         download_root = Path(load_config().download_dir).resolve()
         download_root.mkdir(parents=True, exist_ok=True)
         while True:
             try:
-                coordinator.checkpoint('Descargando listado')
+                if not shared:
+                    coordinator.checkpoint('Descargando listado')
+                observed_at = utc_now()
                 with coordinator.interruptible_read():
                     for attempt in (1, 2):
                         try:
@@ -112,23 +116,79 @@ def run_update(headless=True, progress_callback=None):
                             else:
                                 logging.warning('La descarga XLS falló; se reintentará con una sesión nueva de Edge.')
             except ReadYield:
+                if shared:
+                    raise
                 coordinator.checkpoint('Descarga aplazada por acción prioritaria')
                 continue
-            if coordinator.checkpoint('Procesando listado'):
+            if not shared and coordinator.checkpoint('Procesando listado'):
                 Path(file_path).unlink(missing_ok=True)
                 continue
             _update_progress(progress_callback, 'Procesando listado descargado')
             df = _timed('procesar XLS', process_html_table, file_path)
-            if coordinator.checkpoint('Guardando listado'):
+            if not shared and coordinator.checkpoint('Guardando listado'):
                 Path(file_path).unlink(missing_ok=True)
                 continue
-            _update_progress(progress_callback, 'Guardando cambios en la base de datos')
-            new_entries, updated_entries = _timed('sincronizar BD', update_database_from_df, df)
-            break
+            cleanup_exports(Path(file_path).parent)
+            return df, observed_at
+    finally:
+        logging.info("Preparación del listado: %.2fs", time.monotonic() - started)
+
+
+def _listing_for_update(headless, progress_callback):
+    from shared_cache import CacheBusy, CacheUnavailable, enabled
+    if not enabled():
+        df, _ = _download_listing(headless, progress_callback)
+        return df, None
+
+    from contextlib import ExitStack
+    import pandas as pd
+    from shared_updater import local_time, open_cache
+    from shared_workflow import list_turn, publish_list
+
+    while True:
+        try:
+            with ExitStack() as stack:
+                try:
+                    cache = open_cache()
+                    folder, snapshot = stack.enter_context(list_turn(
+                        cache, lambda: coordinator.checkpoint('Esperando listado compartido'),
+                        lambda: _update_progress(progress_callback, 'Otro cliente está descargando el listado'),
+                    ))
+                except (OSError, CacheUnavailable, ValueError, KeyError, TypeError) as error:
+                    logging.warning('Carpeta compartida no disponible; se descargará desde Maximo: %s', error)
+                    break
+                if snapshot is not None:
+                    logging.info('Listado reutilizado desde la compartida')
+                    _update_progress(progress_callback, 'Usando el listado de la carpeta compartida')
+                    return pd.DataFrame(snapshot['rows']), local_time(snapshot['observed_at'])
+
+                df, observed_at = _download_listing(headless, progress_callback, shared=True)
+                try:
+                    publish_list(folder, df, observed_at, cache=cache)
+                except (CacheBusy, OSError, ValueError) as error:
+                    logging.warning('No se pudo publicar el listado; se aplicará la descarga local: %s', error)
+                return df, local_time(observed_at)
+        except ReadYield:
+            coordinator.checkpoint('Descarga aplazada por acción prioritaria')
+
+    _update_progress(progress_callback, 'Carpeta compartida inaccesible · descargando desde Maximo')
+    df, observed_at = _download_listing(headless, progress_callback)
+    return df, local_time(observed_at)
+
+
+@scheduled("Actualizar listado de Maximo", MANUAL)
+def run_update(headless=True, progress_callback=None):
+    started = time.monotonic()
+    try:
+        df, observed_at = _listing_for_update(headless, progress_callback)
+        _update_progress(progress_callback, 'Guardando cambios en la base de datos')
+        if observed_at is None:
+            result = update_database_from_df(df)
+        else:
+            result = update_database_from_df(df, shared_observation=observed_at)
         logging.info("Actualización de base de datos completada.")
         _update_progress(progress_callback, 'Finalizando actualización')
-        cleanup_exports(Path(file_path).parent)
-        return new_entries, updated_entries
+        return result
     finally:
         logging.info("Actualización total: %.2fs", time.monotonic() - started)
 
@@ -138,6 +198,15 @@ def reconcile_inactive_tracking(limit=INACTIVE_RECONCILIATION_LIMIT,
                                 minimum_age_hours=INACTIVE_RECONCILIATION_HOURS,
                                 progress_callback=None):
     """Contrasta en Maximo OT históricas con seguimiento que requiere revisión."""
+    from shared_cache import enabled
+    if enabled():
+        from shared_updater import reconcile
+        return _observe_shared_read(reconcile, limit, minimum_age_hours, progress_callback)
+    return _reconcile_direct(limit, minimum_age_hours, progress_callback)
+
+
+@monitor_read()
+def _reconcile_direct(limit, minimum_age_hours, progress_callback):
     candidates = inactive_tracking_candidates(limit, minimum_age_hours)
     if not candidates:
         logging.info("Conciliación de OT inactivas: no hay candidatas pendientes.")
@@ -180,6 +249,12 @@ def reconcile_inactive_tracking(limit=INACTIVE_RECONCILIATION_LIMIT,
                             ot,
                         )
             except Exception as exc:
+                if isinstance(exc, MaximoConnectionError):
+                    raise
+                if (failure := network_error(exc)) is not None:
+                    raise failure from exc
+                if isinstance(exc, WebDriverException):
+                    check_login_access(driver)
                 logging.warning("No se pudo conciliar la OT inactiva %s: %s", ot, exc)
             finally:
                 if progress_callback is not None:
@@ -201,6 +276,28 @@ def enrich_fault_descriptions(limit=FAULT_DESCRIPTION_LIMIT,
                               include_fault=True, include_detail=False, cancel_event=None,
                               force_ots=None, progress_callback=None):
     """Read optional fault and full details in the same Maximo session/OT visit."""
+    from shared_cache import enabled
+    if enabled() and force_ots is None:
+        from shared_updater import enrich
+        return _observe_shared_read(enrich, limit, minimum_age_hours, include_fault,
+                                    include_detail, cancel_event, progress_callback)
+    return _enrich_direct(limit, minimum_age_hours, include_fault, include_detail,
+                          cancel_event, force_ots, progress_callback)
+
+
+def _observe_shared_read(function, *args):
+    from login_guard import connection_health
+    try:
+        return function(*args)
+    except MaximoConnectionError as error:
+        if connection_health.snapshot() is None:
+            connection_health.failed(error)
+        raise
+
+
+@monitor_read()
+def _enrich_direct(limit, minimum_age_hours, include_fault, include_detail,
+                   cancel_event, force_ots, progress_callback):
     forced = force_ots is not None
     if forced:
         # Explicit selection only: never reset read timestamps or scan all rows.
@@ -263,6 +360,12 @@ def enrich_fault_descriptions(limit=FAULT_DESCRIPTION_LIMIT,
                     if apply_fault_description(ot, description, **({"force": True} if forced else {})):
                         completed += 1
                 except Exception as exc:
+                    if isinstance(exc, MaximoConnectionError):
+                        raise
+                    if (failure := network_error(exc)) is not None:
+                        raise failure from exc
+                    if isinstance(exc, WebDriverException):
+                        check_login_access(driver)
                     if cancel_event is not None and cancel_event.is_set():
                         break
                     mark_fault_description_attempt(ot)
@@ -279,6 +382,12 @@ def enrich_fault_descriptions(limit=FAULT_DESCRIPTION_LIMIT,
                     else:
                         logging.warning('Actualización manual OT %s: estado vacío o registro ausente; se conserva el seguimiento anterior', ot)
                 except Exception as exc:
+                    if isinstance(exc, MaximoConnectionError):
+                        raise
+                    if (failure := network_error(exc)) is not None:
+                        raise failure from exc
+                    if isinstance(exc, WebDriverException):
+                        check_login_access(driver)
                     if cancel_event is not None and cancel_event.is_set():
                         break
                     logging.warning('No se pudo leer el seguimiento de la OT %s; se conserva el anterior: %s', ot, exc)
@@ -296,6 +405,12 @@ def enrich_fault_descriptions(limit=FAULT_DESCRIPTION_LIMIT,
                     if cancel_event is not None and cancel_event.is_set():
                         break
                 except Exception as exc:
+                    if isinstance(exc, MaximoConnectionError):
+                        raise
+                    if (failure := network_error(exc)) is not None:
+                        raise failure from exc
+                    if isinstance(exc, WebDriverException):
+                        check_login_access(driver)
                     if cancel_event is not None and cancel_event.is_set():
                         break
                     mark_detailed_description_attempt(ot)

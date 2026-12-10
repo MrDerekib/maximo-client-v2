@@ -70,7 +70,6 @@ class WarehouseRetryUiTests(TestCase):
         self.assertTrue(dialog.start_button.isHidden())
         self.assertTrue(dialog.recheck_button.isHidden())
         self.assertTrue(dialog.stop_button.isHidden())
-        self.assertTrue(dialog.retry_button.isHidden())
         self.assertFalse(dialog.close_button.isHidden())
 
     def test_failure_prompt_contains_stage_and_cause_and_reuses_recovery_action(self):

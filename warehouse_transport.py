@@ -208,48 +208,51 @@ class WarehouseSession:
         button.click()  # Never retry this confirmation.
 
     def history_count(self, caption):
-        """Read complete native history to distinguish SAT variants sharing ISSUE."""
-        self.reader.check_ot()
-        self.reader.reject_dialogs()
-        link = self.driver.find_element(By.CSS_SELECTOR, 'a[eventtype="ASSIGNWF"]')
-        self.driver.execute_script('arguments[0].click()', link)
-        self.reader.wait(lambda d: bool(self.reader.dialogs()), 'asignaciones de consulta')
-        self.reader.idle()
-        dialog = self.reader.dialogs()[0]
-        if dialog.get_attribute('id') != 'assignwf-dialog_inner':
-            raise RuntimeError('No se abrió la consulta de asignaciones.')
-        buttons = [b for b in dialog.find_elements(By.TAG_NAME, 'button')
-                   if b.text.strip() == 'Ver historial de flujo de trabajo']
-        if len(buttons) != 1:
-            raise RuntimeError('No se encontró el historial de consulta.')
-        buttons[0].click()
-        self.reader.wait(lambda d: any(e.get_attribute('id') == 'historywf-dialog_inner'
-                                      for e in self.reader.dialogs()), 'historial de consulta')
-        count = 0
-        try:
-            for page in range(100):
-                self.reader.idle()
-                self.reader.check_ot()
-                dialog = self.driver.find_element(By.ID, 'historywf-dialog_inner')
-                descriptions = self.driver.execute_script('return [...arguments[0].querySelectorAll("tr.tablerow")].map(r=>r.cells[4]?.innerText.trim())', dialog)
-                count += sum(normalized(d) == normalized(caption) for d in descriptions)
-                position = re.search(r'\d+\s*-\s*\d+\s+de\s+\d+', dialog.text)
-                following = dialog.find_elements(By.CSS_SELECTOR, 'a[title^="Página siguiente"]')
-                if not following or 'next_on' not in following[0].find_element(By.TAG_NAME, 'img').get_attribute('src'):
-                    return count
-                if not position:
-                    raise RuntimeError('Paginación del historial no reconocida.')
-                previous = position.group()
-                following[0].click()
-                self.reader.wait(lambda d: previous not in d.find_element(By.ID, 'historywf-dialog_inner').text,
-                                 'siguiente página de historial')
-            raise RuntimeError('Historial demasiado extenso; requiere revisión.')
-        finally:
-            if any(d.get_attribute('id') == 'historywf-dialog_inner' for d in self.reader.dialogs()):
-                self.driver.execute_script("sendEvent('dialogcancel','historywf-dialog',null,null)")
-                self.reader.wait(lambda d: not self.reader.dialogs(), 'cerrar consulta de historial')
-                self.reader.idle()
+        return read_workflow_history_count(self.driver, self.reader, caption)
 
+
+def read_workflow_history_count(driver, reader, caption):
+    """Read complete native history to distinguish SAT variants sharing ISSUE."""
+    reader.check_ot()
+    reader.reject_dialogs()
+    link = driver.find_element(By.CSS_SELECTOR, 'a[eventtype="ASSIGNWF"]')
+    driver.execute_script('arguments[0].click()', link)
+    reader.wait(lambda d: bool(reader.dialogs()), 'asignaciones de consulta')
+    reader.idle()
+    dialog = reader.dialogs()[0]
+    if dialog.get_attribute('id') != 'assignwf-dialog_inner':
+        raise RuntimeError('No se abrió la consulta de asignaciones.')
+    buttons = [b for b in dialog.find_elements(By.TAG_NAME, 'button')
+               if b.text.strip() == 'Ver historial de flujo de trabajo']
+    if len(buttons) != 1:
+        raise RuntimeError('No se encontró el historial de consulta.')
+    buttons[0].click()
+    reader.wait(lambda d: any(e.get_attribute('id') == 'historywf-dialog_inner'
+                                  for e in reader.dialogs()), 'historial de consulta')
+    count = 0
+    try:
+        for page in range(100):
+            reader.idle()
+            reader.check_ot()
+            dialog = driver.find_element(By.ID, 'historywf-dialog_inner')
+            descriptions = driver.execute_script('return [...arguments[0].querySelectorAll("tr.tablerow")].map(r=>r.cells[4]?.innerText.trim())', dialog)
+            count += sum(normalized(d) == normalized(caption) for d in descriptions)
+            position = re.search(r'\d+\s*-\s*\d+\s+de\s+\d+', dialog.text)
+            following = dialog.find_elements(By.CSS_SELECTOR, 'a[title^="Página siguiente"]')
+            if not following or 'next_on' not in following[0].find_element(By.TAG_NAME, 'img').get_attribute('src'):
+                return count
+            if not position:
+                raise RuntimeError('Paginación del historial no reconocida.')
+            previous = position.group()
+            following[0].click()
+            reader.wait(lambda d: previous not in d.find_element(By.ID, 'historywf-dialog_inner').text,
+                             'siguiente página de historial')
+        raise RuntimeError('Historial demasiado extenso; requiere revisión.')
+    finally:
+        if any(d.get_attribute('id') == 'historywf-dialog_inner' for d in reader.dialogs()):
+            driver.execute_script("sendEvent('dialogcancel','historywf-dialog',null,null)")
+            reader.wait(lambda d: not reader.dialogs(), 'cerrar consulta de historial')
+            reader.idle()
 
 
 def default_recovery_store():
@@ -321,7 +324,7 @@ def reconcile_closed_repairs(records, store, *, session_factory=WarehouseSession
 
 def _recover_one(record, store, session_factory, journal, stop, attempts=2):
     item = recovery_item(record); action = record['action']
-    result = WarehouseResult(item, status='uncertain', step='Reverificar resultado',
+    result = WarehouseResult(item, status='uncertain', step='Comprobar resultado',
                              completed_steps=4, operation_id=record['operation_id'])
     try:
         current = store.get(item.ot)
@@ -335,7 +338,7 @@ def _recover_one(record, store, session_factory, journal, stop, attempts=2):
         return replace(result, detail='No se pudo comprobar el registro pendiente: '+sanitize(str(exc))[:400])
     if preparation_retry_allowed(record):
         return replace(result,status='failed',step='Preparación incompleta',completed_steps=1,
-            detail=record.get('last_error','')+' No se llegó a Enrutar. Usa Reintentar preparación para revisar los datos y confirmar un nuevo intento.')
+            detail=record.get('last_error','')+' No se llegó a Enrutar. Se recuperarán los datos para revisarlos antes de continuar con «Revisar y reintentar».')
     if stop.is_set():
         return replace(result, detail='Reverificación detenida; la operación sigue pendiente.')
     if record.get('verified_status') == FINAL_STATES[action]:
@@ -394,7 +397,7 @@ def _recover_one(record, store, session_factory, journal, stop, attempts=2):
     return result
 
 
-@scheduled('Reverificar operaciones de almacén', HIGH)
+@scheduled('Revisar operaciones pendientes', HIGH)
 def reverify_pending(records, *, recovery_store=None, stop=None, progress=None, journal=None,
                      session_factory=WarehouseSession):
     store = recovery_store or default_recovery_store()
@@ -544,7 +547,7 @@ def run_live(items, action, *, stop=None, progress=None, journal=None, details=N
                     if existing and not retrying:
                         result=replace(result,status='uncertain',step='Operación anterior pendiente',
                             detail='Esta OT tiene una operación pendiente. Usa '+
-                            ('Revisar y reintentar' if ACTIONS[action].role=='warehouse' else 'Reverificar')+
+                            'Revisar y reintentar'+
                             '; no se enviará otra acción ahora.')
                         journal({'event':'duplicate_blocked','ot':item.ot,'action':action,
                                  'pending_action':existing['action'],'operation_id':existing['operation_id']})
