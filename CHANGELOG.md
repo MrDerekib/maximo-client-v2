@@ -1,5 +1,14 @@
 # Historial de cambios
 
+## 1.7.1 — Compatibilidad con la caché del MVP
+
+### Resumen
+
+- Actualiza automáticamente la cola local de estados que usaban las instalaciones del MVP y conserva los cambios pendientes. Estas instalaciones pueden volver a compartir seguimientos con el resto de equipos.
+- La barra inferior distingue los errores de la base local de los problemas de conexión con la carpeta compartida.
+- El panel de diagnóstico cuenta por separado los clientes con señal reciente y los que han dejado de enviarla.
+- En los equipos del dominio Indra, la primera apertura configura las carpetas SMB del laboratorio por defecto. Los ajustes que se guarden después se respetan.
+
 ## 1.7.0 — Caché compartida y diagnóstico de equipos
 
 ### Resumen

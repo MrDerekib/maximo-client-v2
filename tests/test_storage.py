@@ -41,6 +41,38 @@ class CredentialStoreTests(unittest.TestCase):
 
 
 class StorageMigrationTests(unittest.TestCase):
+    @unittest.skipUnless(config.os.name == "nt", "Caché SMB corporativa en Windows")
+    def test_smb_defaults_upgrade_and_keep_custom_paths_and_later_opt_out(self):
+        with temporary_directory() as folder:
+            target = Path(folder) / "config.json"
+            with patch.object(config, "CONFIG_PATH", target), \
+                 patch.object(config, "DEVELOPMENT_MODE", False), \
+                 patch.dict(config.os.environ, {"USERDNSDOMAIN": "INDRA.ES"}):
+                theme = {"theme": "dracula", "shared_cache_root": "", "shared_cache_backup": ""}
+                target.write_text(json.dumps(theme), encoding="utf-8")
+                config.initialize_shared_cache_defaults()
+                defaults = json.loads(target.read_text(encoding="utf-8"))
+                self.assertEqual(defaults["shared_cache_root"], config.validate_shared_cache_root(config.LAB_SHARED_CACHE_ROOT))
+                self.assertEqual(defaults["shared_cache_backup"], config.LAB_SHARED_CACHE_BACKUP)
+                self.assertEqual(defaults["theme"], "dracula")
+                self.assertTrue(defaults["shared_cache_defaults_applied"])
+
+                defaults.update(shared_cache_root="", shared_cache_backup="")
+                target.write_text(json.dumps(defaults), encoding="utf-8")
+                config.initialize_shared_cache_defaults()
+                self.assertEqual(json.loads(target.read_text(encoding="utf-8")), defaults)
+
+                custom = {**theme, "shared_cache_root": r"\\srv\cache"}
+                target.write_text(json.dumps(custom), encoding="utf-8")
+                config.initialize_shared_cache_defaults()
+                self.assertEqual(json.loads(target.read_text(encoding="utf-8")),
+                                 dict(custom, shared_cache_defaults_applied=True))
+
+                another_maximo = {**theme, "maximo_url": "https://maximo.example.test/"}
+                target.write_text(json.dumps(another_maximo), encoding="utf-8")
+                config.initialize_shared_cache_defaults()
+                self.assertEqual(json.loads(target.read_text(encoding="utf-8")), another_maximo)
+
     def test_migration_copies_and_verifies_data_and_removes_plaintext_secrets(self):
         with temporary_directory() as folder:
             root = Path(folder)

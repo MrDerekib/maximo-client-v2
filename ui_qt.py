@@ -6,6 +6,7 @@ configure_numerical_threads()
 
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -35,7 +36,7 @@ from themed_progress import ThemedProgressDialog as QProgressDialog
 from native_titlebar import NativeTitleBarStyler
 from typography import FONT_OPTIONS, normalize_font, apply_font
 from app_paths import APP_ROOT, BACKUP_DIR, CONFIG_PATH, DB_PATH, DEVELOPMENT_MODE, DOWNLOAD_DIR, PROGRAM_DIR, EDGE_PROFILE_DIR, EXPORT_DIR, LOG_DIR, PROFILES_PATH, UPDATE_CACHE_DIR, WAREHOUSE_DEVELOPMENT_MODE
-from config import AppConfig, DEFAULT_REPAIR_ORIGIN_PROJECTS, LAB_SHARED_CACHE_BACKUP, LAB_SHARED_CACHE_ROOT, credentials_configured, load_config, save_config, validate_shared_cache_root
+from config import AppConfig, DEFAULT_REPAIR_ORIGIN_PROJECTS, LAB_SHARED_CACHE_BACKUP, LAB_SHARED_CACHE_ROOT, credentials_configured, initialize_shared_cache_defaults, load_config, save_config, validate_shared_cache_root
 from appearance import (readable_color, profile_for, custom_legibility, normalize_custom_legibility, THEME_PALETTES, THEME_LABELS, _LIGHT_HEX_ROLES, PROFILES, effective_palette,
                         legibility_css, application_legibility_css, appearance_overrides, tracking_style, presence_style, component_css)
 from failure_catalog import resolve_selection
@@ -2624,16 +2625,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         heartbeat_due = now >= getattr(self, "_diagnostics_next_heartbeat", 0)
         snapshot = None
         if heartbeat_due:
-            result = getattr(self, "_shared_cache_bar_result", None)
-            if getattr(self, "_shared_replica_sync_paths", None):
-                cache_state = "Sincronizando respaldo"
-            elif not result:
-                cache_state = "Comprobando"
-            elif result[1]:
-                cache_state = "Sin conexión"
-            elif Path(result[2]) != Path(roots[0]):
-                cache_state = "Respaldo activo"
-            else:
+            cache_state, _, _ = self._shared_cache_indicator()
+            if cache_state == "Activa":
                 cache_state = "Principal activa"
             pause = connection_health.snapshot()
             snapshot = {
@@ -2692,11 +2685,16 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         if self._closing or not root or getattr(self, "_shared_sync_pending", False):
             return
         now = time.monotonic()
+        if now < getattr(self, "_shared_local_retry_at", 0):
+            return
         self._shared_sync_pending = True
         maintenance_due = now >= getattr(self, "_shared_next_maintenance", 0)
+        active = root
 
         def synchronize():
+            nonlocal active
             cache = open_cache()
+            active = str(cache.root)
             if maintenance_due and cache.route:
                 try:
                     cache.route.maintain(
@@ -2730,7 +2728,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             if import_due:
                 self._shared_history_root = active
                 self._shared_next_history = now + 300
-            self._shared_cache_bar_result = (root, "", active)
+            self._shared_local_retry_at = 0
+            self._shared_cache_bar_result = (root, "", "", active)
             self._refresh_shared_cache_bar()
             if (self.shared_cache_path_edit.text().strip() == root
                     and self.shared_cache_backup_edit.text().strip() == backup
@@ -2748,8 +2747,14 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                 return synchronize(), None
             except CacheBusy:
                 return None, None
-            except (OSError, CacheUnavailable, ValueError, KeyError) as error:
-                return None, str(error)
+            except sqlite3.Error:
+                logging.exception("No se pudo sincronizar la base local con SMB.")
+                return None, ("Error de base local", "No se pudo sincronizar la base local. Consulta el diagnóstico.")
+            except (OSError, CacheUnavailable) as error:
+                return None, ("Sin conexión", str(error))
+            except (ValueError, KeyError):
+                logging.exception("Datos no válidos al sincronizar la caché SMB.")
+                return None, ("Error de sincronización", "No se pudieron leer los datos compartidos. Consulta el diagnóstico.")
 
         def finished(outcome):
             result, error = outcome
@@ -2758,12 +2763,19 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                 return
             self._shared_sync_pending = False
             if error and not self._closing and (root, backup) == (self.cfg.shared_cache_root, self.cfg.shared_cache_backup):
-                self._shared_cache_bar_result = (root, error, root)
+                state, detail = error
+                if state == "Error de base local":
+                    self._shared_local_retry_at = time.monotonic() + 30
+                self._shared_cache_bar_result = (root, state, detail, active)
                 self._refresh_shared_cache_bar()
-                if self.shared_cache_path_edit.text().strip() == root:
-                    self.shared_cache_status.setText(f"Carpeta temporalmente no disponible. {error}")
+                if (self.shared_cache_path_edit.text().strip() == root
+                        and self.shared_cache_backup_edit.text().strip() == backup):
+                    self.shared_cache_status.setText(detail)
 
-        self._start_task(run, finished, lambda error: finished((None, error)))
+        self._start_task(
+            run, finished,
+            lambda _: finished((None, ("Error de sincronización", "No se pudo sincronizar la caché. Consulta el diagnóstico."))),
+        )
 
     def _show_shared_replica_sync(self, paths, syncing):
         if self._closing or paths != (self.cfg.shared_cache_root, self.cfg.shared_cache_backup):
@@ -2771,28 +2783,27 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self._shared_replica_sync_paths = paths if syncing else None
         self._refresh_shared_cache_bar()
 
+    def _shared_cache_indicator(self):
+        root = self.cfg.shared_cache_root
+        if self._shared_replica_sync_paths == (root, self.cfg.shared_cache_backup):
+            return "Sincronizando respaldo…", "Este equipo tiene el turno de sincronización.", root
+        result = getattr(self, "_shared_cache_bar_result", None)
+        if not result or result[0] != root:
+            return "Comprobando", "Pendiente de comprobar el acceso a la carpeta.", root
+        _, problem, detail, active = result
+        if problem:
+            return problem, detail, active
+        state = "Respaldo activo" if Path(active) != Path(root) else "Activa"
+        return state, "Carpeta disponible para compartir datos.", active
+
     def _refresh_shared_cache_bar(self):
         label = self.shared_cache_bar_label
-        root = self.cfg.shared_cache_root
-        label.setVisible(bool(root))
-        if not root:
-            return
-
-        result = getattr(self, "_shared_cache_bar_result", None)
-        if result is None or result[0] != root:
-            state, detail = "Comprobando", "Pendiente de comprobar el acceso a la carpeta."
-        elif result[1]:
-            state, detail = "Sin conexión", result[1]
-        else:
-            active = result[2] if len(result) > 2 else root
-            state = "Respaldo activo" if Path(active) != Path(root) else "Activa"
-            root = active
-            detail = "Carpeta disponible para compartir datos."
-        if self._shared_replica_sync_paths == (self.cfg.shared_cache_root, self.cfg.shared_cache_backup):
-            state = "Sincronizando respaldo…"
-            detail = "Este equipo tiene el turno de sincronización."
-        label.setText(f"Caché SMB · {state}")
-        label.setToolTip(f"{root}\n{detail}")
+        enabled = bool(self.cfg.shared_cache_root)
+        label.setVisible(enabled)
+        if enabled:
+            state, detail, root = self._shared_cache_indicator()
+            label.setText(f"Caché SMB · {state}")
+            label.setToolTip(f"{root}\n{detail}")
 
     def _refresh_connection_status(self):
         if self._closing:
@@ -3553,6 +3564,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             self._shared_next_maintenance = self._shared_next_history = 0
             self._shared_cache_bar_result = None
             self._shared_replica_sync_paths = None
+            self._shared_local_retry_at = 0
             self._diagnostics_next_heartbeat = 0
             QTimer.singleShot(0, self._sync_shared_diagnostics)
         diagnostics.active = bool(cache_root)
@@ -4111,6 +4123,7 @@ def main():
     if not bridge.is_primary:
         activity_dialog.close()
         return 0
+    initialize_shared_cache_defaults()
     window = MaximoDesktopWindow()
     bridge.uri_received.connect(window.handle_deep_link)
     bridge.activate_requested.connect(window.activate_window)

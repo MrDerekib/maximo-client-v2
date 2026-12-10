@@ -71,9 +71,12 @@ class ClientStatusDialog(QDialog):
         self.refresh.setEnabled(True)
         self.clients, self.folders, accessible = result
         self.table.setRowCount(len(self.clients))
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=15)
+        stale_count = 0
         for index, row in enumerate(self.clients):
             stamp = datetime.fromisoformat(row["at"])
-            stale = datetime.now(timezone.utc) - stamp > timedelta(minutes=15)
+            stale = stamp < cutoff
+            stale_count += stale
             seen = _local_time(row["at"]) + (" · Sin señal reciente" if stale else "")
             pending = row.get("pending")
             values = (
@@ -92,11 +95,16 @@ class ClientStatusDialog(QDialog):
         self.table.clearSelection()
         self.table.setCurrentCell(-1, -1)
         self._selection()
-        self.status.setText(
-            "No se puede acceder a las carpetas de diagnóstico."
-            if not accessible else f"{len(self.clients)} clientes con actividad reciente."
-            if self.clients else "A la espera de la primera señal de un cliente."
-        )
+        if not accessible:
+            summary = "No se puede acceder a las carpetas de diagnóstico."
+        elif not self.clients:
+            summary = "A la espera de la primera señal de un cliente."
+        else:
+            recent = len(self.clients) - stale_count
+            summary = "1 cliente con señal reciente" if recent == 1 else f"{recent} clientes con señal reciente"
+            if stale_count:
+                summary += f" · {stale_count} sin señal reciente"
+        self.status.setText(summary)
 
     def _failed(self, _error):
         self.refresh.setEnabled(True)

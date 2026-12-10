@@ -42,13 +42,43 @@ def init_db():
         _migrate_detailed_descriptions(conn)
         _migrate_priorities(conn)
         _migrate_internal_sat_orders(conn)
-        conn.execute('CREATE TABLE IF NOT EXISTS shared_state_outbox (destination TEXT NOT NULL, ot TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(destination, ot))')
+        _migrate_shared_state_outbox(conn)
         conn.execute('CREATE TABLE IF NOT EXISTS shared_history_imports (ot TEXT PRIMARY KEY, revision TEXT NOT NULL)')
         conn.execute('CREATE TABLE IF NOT EXISTS shared_history_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
         conn.execute('CREATE TABLE IF NOT EXISTS shared_history_evidence (ot TEXT NOT NULL, digest TEXT PRIMARY KEY, payload TEXT NOT NULL)')
         conn.commit()
     finally:
         conn.close()
+
+
+
+def _migrate_shared_state_outbox(conn):
+    """Preserve unsent events from the MVP schema, which had no destination."""
+    def columns():
+        return {row[1] for row in conn.execute("PRAGMA table_info(shared_state_outbox)")}
+
+    create_table = """CREATE TABLE IF NOT EXISTS shared_state_outbox (
+        destination TEXT NOT NULL, ot TEXT NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY(destination, ot)
+    )"""
+    if "destination" in columns():
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = columns()
+        if existing == {"ot", "payload"}:
+            from shared_cache import shared_root
+            destination = (shared_root() or "").casefold()
+            conn.execute("ALTER TABLE shared_state_outbox RENAME TO shared_state_outbox_legacy")
+            conn.execute(create_table)
+            conn.execute("""INSERT INTO shared_state_outbox (destination, ot, payload)
+                            SELECT ?, ot, payload FROM shared_state_outbox_legacy""", (destination,))
+            conn.execute("DROP TABLE shared_state_outbox_legacy")
+        elif not existing:
+            conn.execute(create_table)
+        elif "destination" not in existing:
+            raise sqlite3.DatabaseError("Esquema de cola SMB no reconocido.")
+
 
 
 def _normalize_stored_categories(conn):

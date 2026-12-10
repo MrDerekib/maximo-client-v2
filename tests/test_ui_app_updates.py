@@ -2,6 +2,7 @@
 import tests  # Isolate application data before importing product modules.
 import logging
 import os
+import sqlite3
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,39 @@ class AppUpdateFlowTests(TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_smb_local_database_error_is_distinct_from_disconnection_and_clears(self):
+        window = SimpleNamespace(
+            cfg=SimpleNamespace(shared_cache_root="primary", shared_cache_backup=""),
+            _closing=False, _shared_replica_sync_paths=None, _shared_history_root="primary",
+            _shared_next_history=1000, shared_cache_bar_label=Mock(), shared_cache_path_edit=Mock(),
+            shared_cache_backup_edit=Mock(), shared_cache_status=Mock(), shared_cache_test=Mock(),
+        )
+        window.shared_cache_path_edit.text.return_value = "primary"
+        window.shared_cache_backup_edit.text.return_value = ""
+        window._shared_cache_indicator = lambda: MaximoDesktopWindow._shared_cache_indicator(window)
+        window._refresh_shared_cache_bar = lambda: MaximoDesktopWindow._refresh_shared_cache_bar(window)
+        window._start_task = Mock(side_effect=lambda run, done, failed: done(run()))
+        cache = SimpleNamespace(root=Path("primary"), route=None)
+        with patch("shared_updater.open_cache", return_value=cache) as connect, \
+             patch("shared_workflow.sync_states") as sync, patch("ui_qt.time.monotonic") as clock:
+            clock.return_value = 100
+            sync.side_effect = sqlite3.OperationalError("no such column: destination")
+            with self.assertLogs(level="ERROR"):
+                MaximoDesktopWindow._sync_shared_cache(window)
+            window.shared_cache_bar_label.setText.assert_called_with("Caché SMB · Error de base local")
+            self.assertNotIn("destination", window.shared_cache_status.setText.call_args.args[0])
+            MaximoDesktopWindow._sync_shared_cache(window)
+            self.assertEqual(window._start_task.call_count, 1)
+            clock.return_value = 131
+            connect.side_effect = OSError("Carpeta temporalmente no disponible.")
+            MaximoDesktopWindow._sync_shared_cache(window)
+            window.shared_cache_bar_label.setText.assert_called_with("Caché SMB · Sin conexión")
+            connect.side_effect = None
+            sync.side_effect = None
+            sync.return_value = 0
+            MaximoDesktopWindow._sync_shared_cache(window)
+            window.shared_cache_bar_label.setText.assert_called_with("Caché SMB · Activa")
 
     def test_completing_download_does_not_emit_cancel(self):
         cancel = threading.Event()

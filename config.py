@@ -7,9 +7,10 @@ import sqlite3
 from dataclasses import dataclass, asdict, field, fields
 from contextlib import closing
 from pathlib import Path, PureWindowsPath
+from urllib.parse import urlsplit
 
 from app_paths import (
-    BACKUP_DIR, BASE_DIR, CONFIG_PATH, DB_PATH, DOWNLOAD_DIR,
+    BACKUP_DIR, BASE_DIR, CONFIG_PATH, DB_PATH, DEVELOPMENT_MODE, DOWNLOAD_DIR,
     EXPORT_DIR, LOG_DIR, PROFILES_PATH,
     create_unique_file, ensure_user_directories,
 )
@@ -56,6 +57,7 @@ class AppConfig:
     auto_update_interval_min: int = 10
     shared_cache_root: str = ""
     shared_cache_backup: str = ""
+    shared_cache_defaults_applied: bool = False
     reconciliation_enabled: bool = True
     reconciliation_batch_size: int = 5
     fault_descriptions_enabled: bool = False
@@ -304,6 +306,32 @@ def _migrate_legacy_storage() -> None:
     legacy.setdefault("background_edge_mode", "headless")
     cfg = AppConfig(**{key: value for key, value in legacy.items() if key in allowed})
     save_config(cfg)
+
+def initialize_shared_cache_defaults():
+    """Initialize the LAB-BAD preset once for the corporate Windows deployment."""
+    corporate = (os.environ.get("USERDNSDOMAIN", "").casefold() == "indra.es"
+                 or os.environ.get("USERDOMAIN", "").casefold() == "indra")
+    if DEVELOPMENT_MODE or os.name != "nt" or not corporate:
+        return
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if data.get("shared_cache_defaults_applied") is True:
+            return
+        if urlsplit(data.get("maximo_url", AppConfig.maximo_url)).hostname != "eam.indraweb.net":
+            return
+
+        principal = validate_shared_cache_root(data.get("shared_cache_root"))
+        default_root = validate_shared_cache_root(LAB_SHARED_CACHE_ROOT)
+        if not principal:
+            principal = default_root
+            data["shared_cache_root"] = principal
+        if PureWindowsPath(principal) == PureWindowsPath(default_root) and not data.get("shared_cache_backup"):
+            data["shared_cache_backup"] = validate_shared_cache_root(LAB_SHARED_CACHE_BACKUP)
+        data["shared_cache_defaults_applied"] = True
+        _atomic_json(CONFIG_PATH, data)
+    except (OSError, ValueError, TypeError, AttributeError):
+        logging.warning("No se pudo aplicar la configuración inicial de la caché SMB.", exc_info=True)
+
 
 def load_config() -> AppConfig:
     ensure_user_directories()

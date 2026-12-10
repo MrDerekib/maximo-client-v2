@@ -120,8 +120,10 @@ def sync_states(cache=None):
     folder.mkdir(exist_ok=True)
     changed = 0
     with closing(db.get_connection()) as conn:
-        for ot, encoded in conn.execute('SELECT ot,payload FROM shared_state_outbox WHERE destination=?',
-                                       (queue_root,)).fetchall():
+        # A legacy queue without an SMB path can be delivered once a share is configured.
+        for destination, ot, encoded in conn.execute(
+                "SELECT destination,ot,payload FROM shared_state_outbox WHERE destination IN (?, '')",
+                (queue_root,)).fetchall():
             try:
                 with routed_write(cache), exclusive(folder / (ot + '.lock')):
                     path = folder / (ot + '.json')
@@ -131,7 +133,7 @@ def sync_states(cache=None):
                         atomic_json(path, event)
                     with conn:
                         conn.execute('DELETE FROM shared_state_outbox WHERE destination=? AND ot=? AND payload=?',
-                                     (queue_root, ot, encoded))
+                                     (destination, ot, encoded))
             except CacheBusy:
                 continue
         for path in folder.glob('*.json'):

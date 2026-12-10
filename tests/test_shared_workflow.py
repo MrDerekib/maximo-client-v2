@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 import sqlite3
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -10,7 +11,7 @@ from unittest.mock import patch
 import pandas as pd
 import db
 from shared_cache import utc_now
-from shared_workflow import list_turn, publish_list, sync_states
+from shared_workflow import SCOPE, list_turn, publish_list, sync_states
 from tests.test_support import temporary_directory
 
 
@@ -65,6 +66,31 @@ class SharedWorkflowTests(unittest.TestCase):
                 ]), utc_now())
             with list_turn(cache, lambda: None, lambda: None) as (_, snapshot):
                 self.assertEqual(snapshot, published)
+
+    def test_migrates_pending_mvp_state_events_with_or_without_configured_share(self):
+        for configured in (False, True):
+            with self.subTest(configured=configured), temporary_directory() as folder:
+                root = Path(folder)
+                file = root / 'legacy.db'
+                event = {'schema': 1, 'scope': SCOPE, 'ot': '123',
+                         'serial': 'SER', 'status': 'CLOSE', 'observed_at': utc_now()}
+                encoded = json.dumps(event)
+                with closing(sqlite3.connect(file)) as conn, conn:
+                    conn.execute('CREATE TABLE shared_state_outbox (ot TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+                    conn.execute('INSERT INTO shared_state_outbox VALUES (?,?)', ('123', encoded))
+                with patch.object(db, 'get_connection', side_effect=lambda: sqlite3.connect(file)), \
+                     patch.object(db, 'BACKUP_DIR', root / 'backups'), \
+                     patch('shared_cache.shared_root', return_value=str(root) if configured else None):
+                    db.init_db()
+                    db.init_db()
+                    with closing(db.get_connection()) as conn:
+                        self.assertEqual(conn.execute('SELECT * FROM shared_state_outbox').fetchall(),
+                                         [(str(root).casefold() if configured else '', '123', encoded)])
+                    with patch('shared_workflow.enabled', return_value=True):
+                        sync_states(SimpleNamespace(root=root))
+                    self.assertEqual(json.loads((root / 'cambios-estado/123.json').read_text(encoding='utf-8')), event)
+                    with closing(db.get_connection()) as conn:
+                        self.assertEqual(conn.execute('SELECT * FROM shared_state_outbox').fetchall(), [])
 
     def test_newer_operation_is_shared_and_survives_old_list(self):
         with temporary_directory() as folder:
