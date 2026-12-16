@@ -34,9 +34,11 @@ Consulta los [criterios de lectura y reintento](lectura-informacion.md).
 
 ### Preferencias anteriores
 
-Si alguna descripción estaba habilitada, MD selecciona **Completa**, incluso si la conciliación
-estaba desactivada. Esto habilita también la revisión histórica y ambas descripciones. Si solo
-se revisaban estados, selecciona **Estado**. Si todo estaba desactivado, conserva **Desactivada**.
+En instalaciones nuevas y al migrar configuraciones anteriores a 1.8, MD selecciona **Completa**
+para que todos los equipos aporten datos a la carpeta compartida. Esto activa la revisión de
+estados y ambas descripciones incluso si antes todo estaba desactivado. Para detener las lecturas
+automáticas, elige **Desactivada** y guarda los cambios. MD respeta la modalidad ya guardada en 1.8.
+
 Con una sola tarea habilitada se usa su tamaño de lote. Con ambas o ninguna se conserva el mayor.
 Al guardar, MD conserva las claves antiguas con los valores equivalentes por compatibilidad.
 

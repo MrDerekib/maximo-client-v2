@@ -6,7 +6,7 @@
 
 - **OT que ya no están en Maximo.** En Configuración → Datos y sincronización puedes mostrarlas, ocultarlas de inmediato o darles un margen de gracia (24 h por defecto). La información de esas OT se conserva siempre: ya no existe «Eliminar inactivas» ni «Eliminar registro local».
 - **Estado desconocido.** MD resuelve las OT de las que solo conocía el historial compartido: las CLOSE/CAN pasan a «No activo» y una lectura directa decide si una OT sigue activa aunque no venga en el listado, guardando la fecha del cambio de estado de Maximo.
-- **Información de OT.** Un único bloque con un solo ajuste (Desactivada, Estado o Completa) y un único lote. Cada OT se consulta una sola vez y se completan primero las más recientes del listado.
+- **Información de OT.** Un único bloque con un solo ajuste (Desactivada, Estado o Completa) y un único lote. Las configuraciones anteriores pasan a **Completa** y las instalaciones nuevas empiezan en esa modalidad para que todos los equipos aporten datos a la carpeta compartida. Cada OT se consulta una sola vez y se completan primero las más recientes del listado.
 - **Actualizar datos desde Maximo.** Lee estado, fecha del cambio, avería y detalle de la OT, y comparte el resultado con los demás equipos.
 - **Última vez visto.** Las OT activas que no salen en tu listado muestran en cursiva la fecha de su última comprobación, y las cerradas leídas directamente conservan la fecha de su cierre.
 - **Carpetas compartidas.** La carpeta principal manda mientras esté disponible; si cae se usa el respaldo, y si no hay ninguna MD consulta Maximo directamente y publica cuando vuelva alguna. Se sincronizan en ambos sentidos.

@@ -24,14 +24,14 @@ class InformationRefreshTests(TestCase):
                     cfg = config.AppConfig(reconciliation_enabled=status, reconciliation_batch_size=7,
                                            fault_descriptions_enabled=fault, detailed_descriptions_enabled=detail,
                                            fault_description_batch_size=3)
-                    preset = 'full' if fault or detail else 'status' if status else 'off'
-                    self.assertEqual(cfg.information_preset, preset)
+                    self.assertEqual(cfg.information_preset, 'full')
                     self.assertEqual(cfg.information_batch_size, 3 if not status and (fault or detail) else 7)
                     saved = config._config_data(cfg)
-                    self.assertEqual(saved['reconciliation_enabled'], preset != 'off')
-                    self.assertEqual(saved['detailed_descriptions_enabled'], preset == 'full')
-                    self.assertEqual(config.AppConfig(**saved).information_preset, preset)
-        self.assertEqual(config.AppConfig().information_preset, 'status')
+                    self.assertTrue(saved['reconciliation_enabled'])
+                    self.assertTrue(saved['fault_descriptions_enabled'])
+                    self.assertTrue(saved['detailed_descriptions_enabled'])
+                    self.assertEqual(config.AppConfig(**saved).information_preset, 'full')
+        self.assertEqual(config.AppConfig().information_preset, 'full')
         for value, expected in ((-1, 1), ('12', 12), (200, 100), ('x', 5), (False, 5)):
             cfg = config.AppConfig(information_preset='off', information_batch_size=value,
                                    fault_descriptions_enabled=True, reconciliation_enabled=True)
@@ -45,11 +45,25 @@ class InformationRefreshTests(TestCase):
         import json
         from pathlib import Path
         path = Path(self.f.path).with_suffix('.json')
-        path.write_text(json.dumps(dict(reconciliation_enabled=False, fault_descriptions_enabled=True,
-                                        fault_description_batch_size=9)), encoding='utf-8')
         with patch.object(config, 'CONFIG_PATH', path), patch.object(config, 'ensure_user_directories'), \
              patch.object(config, '_migrate_legacy_storage'), patch.object(config, '_sanitize_legacy_artifacts'), \
              patch.object(config, 'load_credentials', return_value=('', '')), patch.object(config, 'save_credentials'):
+            with patch.object(config, 'initialize_history'):
+                self.assertEqual(config.load_config().information_preset, 'full')
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['information_preset'], 'full')
+            for data, expected in (({}, 'full'), ({'reconciliation_enabled': False}, 'full'),
+                                   ({'reconciliation_enabled': True}, 'full'),
+                                   ({'information_preset': 'off'}, 'off'),
+                                   ({'information_preset': 'status'}, 'status'),
+                                   ({'information_preset': 'full'}, 'full')):
+                with self.subTest(data=data):
+                    path.write_text(json.dumps(data), encoding='utf-8')
+                    cfg = config.load_config()
+                    self.assertEqual(cfg.information_preset, expected)
+                    config.save_config(cfg)
+                    self.assertEqual(config.load_config().information_preset, expected)
+            path.write_text(json.dumps(dict(reconciliation_enabled=False, fault_descriptions_enabled=True,
+                                            fault_description_batch_size=9)), encoding='utf-8')
             cfg = config.load_config()
             self.assertEqual((cfg.information_preset, cfg.information_batch_size), ('full', 9))
             cfg.set_information('status', 8)
@@ -156,10 +170,21 @@ class InformationRefreshTests(TestCase):
         self.assertEqual(search.send_keys.call_count, 2)
         self.assertEqual(db.get_fault_description('1'), 'Descripción')
 
+    def test_settings_show_and_save_full_after_migrating_disabled_reads(self):
+        import config
+        cfg = config.AppConfig(reconciliation_enabled=False, fault_descriptions_enabled=False,
+                               detailed_descriptions_enabled=False, fault_description_batch_size=9)
+        with self.f.qt_window(cfg) as (w, qt):
+            self.assertEqual(w.information_combo.currentText(), 'Completa')
+            self.assertEqual(w.information_batch_spin.value(), 9)
+            self.assertTrue(w.save_settings(show_feedback=False))
+            saved = config._config_data(qt.save_config.call_args.args[0])
+            self.assertEqual((saved['information_preset'], saved['information_batch_size']), ('full', 9))
+
     def test_single_settings_preset_and_cancel_background_and_selection(self):
         with self.f.qt_window() as (w,qt):
             self.assertEqual(w.information_card.title(), "Información de OT")
-            self.assertEqual(w.information_combo.currentData(), 'status')
+            self.assertEqual(w.information_combo.currentData(), 'full')
             self.assertFalse(hasattr(w, 'reconcile_check'))
             self.assertFalse(hasattr(w, 'fault_descriptions_check'))
             w.information_combo.setCurrentIndex(w.information_combo.findData('off'))

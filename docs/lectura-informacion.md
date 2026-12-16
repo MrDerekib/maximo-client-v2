@@ -86,6 +86,11 @@ más reciente de otro cliente hasta que se relea (decisión pendiente para los c
   faltan. Incluye también las OT activas con avería o descripción detallada pendientes. El
   listado XLS sigue aportando el estado de las activas.
 
+Las instalaciones nuevas y las configuraciones anteriores a 1.8 empiezan en **Completa** para
+que todos los equipos aporten datos a la carpeta compartida, incluso si antes solo se revisaban
+estados o se habían desactivado todas las lecturas. MD respeta la modalidad guardada en 1.8.
+La migración mantiene el cálculo del lote y el intervalo de 24 horas.
+
 El contador «OT pendientes» incluye OT ocultas y todas las anteriores. En **Completa**, la cola
 atiende primero las OT activas con descripciones pendientes. Después van las OT cuyo estado toca
 comprobar. Dentro de cada grupo (descripciones de activas; estado) el orden es:

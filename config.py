@@ -143,7 +143,7 @@ class AppConfig:
         preset = self.information_preset
         descriptions = self.fault_descriptions_enabled is True or self.detailed_descriptions_enabled is True
         if preset is None:
-            preset = "full" if descriptions else "status" if self.reconciliation_enabled is True else "off"
+            preset = "full"
         batch = self.information_batch_size
         if batch is None:
             status_batch = _batch_size(self.reconciliation_batch_size)
