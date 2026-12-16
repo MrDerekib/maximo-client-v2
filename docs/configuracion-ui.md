@@ -5,7 +5,7 @@ La UI Qt mantiene cuatro pestañas con los mismos controles y ajustes existentes
 | Pestaña | Contenido |
 | --- | --- |
 | General | Credenciales, actualizaciones de MD, tema y legibilidad |
-| Datos y sincronización | Actualización de Maximo, conciliación, información ampliada, prioridades locales, mantenimiento y rutas |
+| Datos y sincronización | Actualización de Maximo, información de OT, visibilidad, prioridades locales y rutas |
 | Técnico y extensión | Inicio/cierre y anomalías de Edge, impresión y SAT técnico |
 | Almacén | Activación de acciones y detalles de SAT |
 
@@ -17,10 +17,35 @@ afectan a todas las pestañas. Las columnas se apilan cuando falta ancho; un gru
 
 ## Acciones de datos
 
-En **Maximo Desktop Menú** puedes revisar las OTs no activas, completar la
-información pendiente o cancelar una lectura en curso. En **Datos y
-sincronización** se mantienen los contadores, las preferencias de segundo plano
-y los tamaños de lote.
+En **Datos y sincronización → Información de OT** se elige una modalidad y un tamaño de lote
+de 1 a 100 OT. La opción predeterminada es **Estado**, con un lote de 5.
+
+| Modalidad | Lectura automática después de actualizar el listado |
+| --- | --- |
+| Desactivada | Se conserva lo guardado y se omite la tarea de información. |
+| Estado | Comprueba el seguimiento de todas las OT de presencia desconocida y de las que salieron del listado, resuelve si siguen activas y recoge la fecha del cambio cuando está disponible. |
+| Completa | En esa misma visita añade la avería y la descripción detallada pendientes. También completa las descripciones que faltan en las OT activas. |
+
+El contador indica cuántas OT puede revisar MD con la configuración guardada. Cada OT cuenta
+una vez aunque falten varios campos. **Maximo → Completar información de OT** adelanta un lote
+con los mismos límites. **Cancelar lectura de información** detiene las lecturas pendientes.
+El menú contextual **Actualizar datos desde Maximo** sigue disponible en las tres modalidades.
+Consulta los [criterios de lectura y reintento](lectura-informacion.md).
+
+### Preferencias anteriores
+
+En instalaciones nuevas y al migrar configuraciones anteriores a 1.8, MD selecciona **Completa**
+para que todos los equipos aporten datos a la carpeta compartida. Esto activa la revisión de
+estados y ambas descripciones incluso si antes todo estaba desactivado. Para detener las lecturas
+automáticas, elige **Desactivada** y guarda los cambios. MD respeta la modalidad ya guardada en 1.8.
+
+Con una sola tarea habilitada se usa su tamaño de lote. Con ambas o ninguna se conserva el mayor.
+Al guardar, MD conserva las claves antiguas con los valores equivalentes por compatibilidad.
+
+En **OT que ya no aparecen en Maximo** puedes seguir mostrándolas, ocultarlas de
+inmediato o esperar el plazo indicado. Ocultar una OT conserva su registro local
+y permite volver a mostrarla. Las OT ocultas siguen disponibles para conciliación
+y operaciones de almacén.
 
 ## Operaciones
 
@@ -76,8 +101,7 @@ las celdas del modelo y no crea un widget por fila.
 
 El icono de Actualizar Maximo gira mientras la petición del listado está pendiente
 o en ejecución, incluidas las actualizaciones automáticas. Se detiene y vuelve a
-su orientación inicial al completar, fallar o no poder iniciar la tarea. Las tareas
-posteriores (conciliación/ampliación) mantienen sus avisos independientes. El
+su orientación inicial al completar, fallar o no poder iniciar la tarea. La lectura de información de OT que sigue al listado tiene su propio aviso. El
 color sigue el tema y el temporizador de animación se detiene cuando no hay una
 petición de actualización. Cargar Excel reutiliza el importador validado de
 prioridades `.xls`, con la misma revisión previa antes de guardar.

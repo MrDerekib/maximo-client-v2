@@ -120,7 +120,7 @@ class AppUpdateFlowTests(TestCase):
         window = SimpleNamespace(
             close_progress=SimpleNamespace(emit=Mock()), close_dialog=SimpleNamespace(close=Mock()),
             _pending_update=(Path("C:/App/MaximoDesktop.exe"), Path("C:/Cache/files")),
-            _closing=True, _close_finalized=False, enrichment_cancel_event=SimpleNamespace(clear=Mock()),
+            _closing=True, _close_finalized=False, _information_events=[],
             schedule_auto_update=Mock(), _refresh_app_update_block=Mock(), close=Mock(),
         )
         with self.assertLogs(level="ERROR"), patch("ui_qt.start_update", side_effect=OSError("fallo")), patch("ui_qt.QMessageBox.critical") as error:
@@ -152,8 +152,8 @@ class AppUpdateFlowTests(TestCase):
             _closing=False, _credentials_ready=Mock(return_value=True),
             update_lock=threading.Lock(), _start_task=Mock(), status=Mock(),
             refresh_choices=Mock(), refresh_table=Mock(),
-            _refresh_reconciliation_summary=Mock(), _refresh_fault_description_summary=Mock(),
-            start_background_reconcile=Mock(),
+            _refresh_information_summary=Mock(),
+            start_background_information=Mock(),
         )
 
     def test_status_shows_headless_and_defers_or_runs_the_retry(self):
@@ -212,7 +212,7 @@ class AppUpdateFlowTests(TestCase):
         with patch("ui_qt.QMessageBox.critical"):
             failed("failed")
         self.assertFalse(window.update_lock.locked())
-        window.start_background_reconcile.assert_not_called()
+        window.start_background_information.assert_not_called()
 
     def test_update_success_releases_lock_and_starts_reconciliation(self):
         window = self.update_window()
@@ -221,7 +221,7 @@ class AppUpdateFlowTests(TestCase):
         completed((2, 3))
         self.assertFalse(window.update_lock.locked())
         window.refresh_table.assert_called_once()
-        window.start_background_reconcile.assert_called_once()
+        window.start_background_information.assert_called_once()
 
     def test_close_worker_waits_for_tasks_then_closes_sessions_and_profiles(self):
         events = []
@@ -231,8 +231,7 @@ class AppUpdateFlowTests(TestCase):
         driver = Mock()
         driver.quit.side_effect = lambda: events.append("edge_closed")
         window = SimpleNamespace(
-            update_lock=lock, reconcile_lock=threading.Lock(),
-            fault_description_lock=threading.Lock(), _tasks_idle=idle,
+            update_lock=lock, information_lock=threading.Lock(), _tasks_idle=idle,
             ot_sessions=[(driver, "C:/profile")], close_progress=SimpleNamespace(emit=Mock()),
             close_finished=SimpleNamespace(emit=lambda: events.append("finished")),
         )

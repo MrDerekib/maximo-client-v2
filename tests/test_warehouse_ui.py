@@ -75,7 +75,7 @@ class WarehouseUiTests(TestCase):
         host.search_edit=Mock();host.search_edit.text.return_value=''
         host.search_field=Mock(return_value='OT');host.effective_advanced_filters=Mock(return_value={})
         host.filter_choices_cache={'tracking':[]};host._update_list_summary=Mock();host.refresh_table=Mock()
-        host._refresh_reconciliation_summary=Mock()
+        host._refresh_information_summary=Mock()
         try:
             untouched=host.table.item(1,2)
             with patch('ui_qt.fetch_data',return_value=[('DEMO-0','','','','','','SAT EXT','')]):

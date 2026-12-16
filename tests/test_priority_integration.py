@@ -25,7 +25,7 @@ class Harness(QMainWindow):
         self._tasks_idle=threading.Event();self._tasks_idle.set()
         self._closing=False;self.ot_sessions=[]
         self.errors=[]
-        self.update_lock=JobCounter();self.reconcile_lock=JobCounter();self.fault_description_lock=JobCounter()
+        self.update_lock=JobCounter();self.information_lock=JobCounter()
         self.status=QStatusBar(self)
         self.notices=PriorityNotices(lambda text:show_activity_dialog(text,self),self.status.showMessage,self)
         self.destroyed.connect(c.subscribe(self.notices.event_received.emit))
@@ -136,12 +136,12 @@ class IntegrationTests(TestCase):
         c=Coordinator();entered=threading.Event();release=threading.Event();queued=threading.Event()
         browser1,browser2=Mock(),Mock();looked_up=[];errors=[]
         c.subscribe(lambda e:queued.set() if e['kind']=='waiting' and e['priority']==HIGH else None)
-        def read(driver,ot):
+        def read(driver,ot,**kwargs):
             looked_up.append(ot)
             if ot=='1':entered.set();release.wait(3)
             return 'CLOSE'
         def reconcile():
-            try:updater.reconcile_inactive_tracking()
+            try:updater.read_workorder_information()
             except Exception as exc:errors.append(exc)
         @scheduled('Usuario',HIGH)
         def user():
@@ -151,7 +151,9 @@ class IntegrationTests(TestCase):
             try:user()
             except Exception as exc:errors.append(exc)
         with patch('task_priorities.coordinator',c),patch.object(updater,'coordinator',c), \
-             patch.object(updater,'inactive_tracking_candidates',return_value=[('1','EN TALLER'),('2','EN TALLER')]), \
+             patch.object(updater,'open_information_record'), \
+             patch.object(updater,'information_candidates',return_value=[
+                 updater.InformationRequest(ot,'EN TALLER',('status',)) for ot in ('1','2')]), \
              patch.object(updater,'create_edge_profile',side_effect=['profile1','profile2']), \
              patch.object(updater,'setup_driver',side_effect=[browser1,browser2]), \
              patch.object(updater,'login'),patch.object(updater,'open_workorders_app'), \
@@ -175,14 +177,16 @@ class IntegrationTests(TestCase):
         queued=threading.Event();user_entered=threading.Event();user_release=threading.Event()
         browser=Mock();errors=[]
         c.subscribe(lambda e:queued.set() if e['kind']=='waiting' and e['priority']==HIGH else None)
-        def read(driver,ot):unit_entered.set();unit_release.wait(3);return 'CLOSE'
+        def read(driver,ot,**kwargs):unit_entered.set();unit_release.wait(3);return 'CLOSE'
         def reconcile():
-            try:updater.reconcile_inactive_tracking()
+            try:updater.read_workorder_information()
             except Exception as exc:errors.append(exc)
         @scheduled('Usuario',HIGH)
         def user():user_entered.set();user_release.wait(3)
         with patch('task_priorities.coordinator',c),patch.object(updater,'coordinator',c), \
-             patch.object(updater,'inactive_tracking_candidates',return_value=[('1','EN TALLER'),('2','EN TALLER')]), \
+             patch.object(updater,'open_information_record'), \
+             patch.object(updater,'information_candidates',return_value=[
+                 updater.InformationRequest(ot,'EN TALLER',('status',)) for ot in ('1','2')]), \
              patch.object(updater,'create_edge_profile',return_value='owned-profile') as profile, \
              patch.object(updater,'setup_driver',return_value=browser), \
              patch.object(updater,'login'),patch.object(updater,'open_workorders_app'), \
@@ -229,13 +233,13 @@ class IntegrationTests(TestCase):
         w=SimpleNamespace(_closing=False, _list_update_pending=False,
             _credentials_ready=Mock(return_value=True), update_lock=JobCounter(),
             status=Mock(), _start_task=Mock(), refresh_choices=Mock(),refresh_table=Mock(),
-            _refresh_reconciliation_summary=Mock(), _refresh_fault_description_summary=Mock(),
-            start_background_reconcile=Mock())
+            _refresh_information_summary=Mock(),
+            start_background_information=Mock())
         MaximoDesktopWindow.update_now(w)
         w._start_task.call_args.args[1]((1,2))
         self.assertFalse(w._list_update_pending)
         self.assertFalse(w.update_lock.locked())
-        w.start_background_reconcile.assert_called_once()
+        w.start_background_information.assert_called_once()
         MaximoDesktopWindow.update_now(w)
         self.assertEqual(w._start_task.call_count,2)
 
@@ -333,14 +337,13 @@ class IntegrationTests(TestCase):
         from config import AppConfig
         for count in (0,2):
             with self.subTest(count=count):
-                w=SimpleNamespace(_closing=False,cfg=AppConfig(fault_descriptions_enabled=True),
-                    reconcile_lock=JobCounter(),update_lock=JobCounter(),fault_description_lock=JobCounter(),
-                    refresh_table=Mock(),_refresh_reconciliation_summary=Mock(),
-                    _refresh_fault_description_summary=Mock(),status=Mock(),_start_task=Mock(),fault_cancel_action=Mock())
-                MaximoDesktopWindow.start_background_reconcile(w)
+                w=SimpleNamespace(_closing=False,cfg=AppConfig(information_preset='full'),
+                    update_lock=JobCounter(),information_lock=JobCounter(), _information_events=[],
+                    refresh_table=Mock(),_refresh_information_summary=Mock(),
+                    status=Mock(),_start_task=Mock(),information_cancel_action=Mock())
+                w._start_information=lambda priority, **kw: MaximoDesktopWindow._start_information(w, priority, **kw)
+                MaximoDesktopWindow.start_background_information(w)
                 w._start_task.call_args.args[1](count)
-                self.assertEqual(w.refresh_table.call_count,int(count>0))
-                w.refresh_table.reset_mock()
-                MaximoDesktopWindow.start_background_fault_descriptions(w)
-                w._start_task.call_args.args[1](count)
+                self.assertFalse(w.information_lock.locked())
+                self.assertFalse(w.update_lock.locked())
                 self.assertEqual(w.refresh_table.call_count,int(count>0))

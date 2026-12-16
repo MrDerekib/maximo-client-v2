@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 
 from config import AppConfig
 from tests.test_ui_app_updates import QApplication, MaximoDesktopWindow
-from PySide6.QtWidgets import QLabel, QMainWindow
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QLabel, QMainWindow, QTableWidgetItem
 from failure_catalog import default_selection
 
 
@@ -19,8 +20,8 @@ def settings_window():
             self.shared_cache_bar_label = QLabel(self)
             self._shared_replica_sync_paths = None
             for name in ('schedule_auto_update', '_refresh_auto_update_summary', '_refresh_app_update_block',
-                         '_refresh_reconciliation_summary', '_refresh_fault_description_summary',
-                         '_update_fault_description_controls', '_refresh_priorities', 'refresh_table'):
+                         '_refresh_information_summary',
+                         '_update_information_controls', '_refresh_priorities', 'refresh_table'):
                 setattr(self, name, Mock())
             self.setCentralWidget(self._build_settings_page())
             self._load_config()
@@ -103,7 +104,10 @@ class WorkorderStartUiTests(TestCase):
         ui._workorder_selector = Mock()
         ui.table.indexAt.return_value.row.return_value = 0
         ui.table.indexAt.return_value.column.return_value = 1
-        ui.table.item.side_effect = lambda row,col: SimpleNamespace(text=lambda: 'APPR' if col==7 else 'Activo')
+        presence = QTableWidgetItem('Inactiva')
+        presence.setData(Qt.UserRole + 2, 0)
+        tracking = QTableWidgetItem('APPR')
+        ui.table.item.side_effect = lambda row, col: tracking if col == 7 else presence
         ui.selected_ot = Mock(return_value='4314531')
         ui.add_role_action_menus = Mock()
         menu = Mock()
@@ -113,6 +117,7 @@ class WorkorderStartUiTests(TestCase):
         ui.add_role_action_menus.assert_called_once_with(menu)
         ui._start_task.assert_not_called()
         self.assertIn('Abrir OT en Maximo',labels)
+        self.assertNotIn('Eliminar registro local…', labels)
         self.assertNotIn('Iniciar OT',labels)
         self.assertNotIn('Cerrar OT',labels)
         self.assertFalse(hasattr(MaximoDesktopWindow,'start_ot_number'))

@@ -36,9 +36,9 @@ from themed_progress import ThemedProgressDialog as QProgressDialog
 from native_titlebar import NativeTitleBarStyler
 from typography import FONT_OPTIONS, normalize_font, apply_font
 from app_paths import APP_ROOT, BACKUP_DIR, CONFIG_PATH, DB_PATH, DEVELOPMENT_MODE, DOWNLOAD_DIR, PROGRAM_DIR, EDGE_PROFILE_DIR, EXPORT_DIR, LOG_DIR, PROFILES_PATH, UPDATE_CACHE_DIR, WAREHOUSE_DEVELOPMENT_MODE
-from config import AppConfig, DEFAULT_REPAIR_ORIGIN_PROJECTS, LAB_SHARED_CACHE_BACKUP, LAB_SHARED_CACHE_ROOT, credentials_configured, initialize_shared_cache_defaults, load_config, save_config, validate_shared_cache_root
+from config import AppConfig, DEFAULT_REPAIR_ORIGIN_PROJECTS, LAB_SHARED_CACHE_BACKUP, LAB_SHARED_CACHE_ROOT, MAX_INACTIVE_GRACE_HOURS, credentials_configured, initialize_shared_cache_defaults, load_config, save_config, validate_shared_cache_root
 from appearance import (readable_color, profile_for, custom_legibility, normalize_custom_legibility, THEME_PALETTES, THEME_LABELS, _LIGHT_HEX_ROLES, PROFILES, effective_palette,
-                        legibility_css, application_legibility_css, appearance_overrides, tracking_style, presence_style, component_css)
+                        legibility_css, application_legibility_css, appearance_overrides, tracking_style, presence_style, component_css, checked_outside_color)
 from failure_catalog import resolve_selection
 from failure_picker import FailurePathPicker
 from warehouse import workorder_status_label
@@ -51,14 +51,14 @@ from workorder_selection import WorkorderSelection, prepare_row_context_selectio
 from db import (
     apply_started_workorder, apply_closed_repair, apply_warehouse_status,
     clear_current_priority_snapshot, current_priority_ots, current_priority_snapshots,
-    delete_all_inactive_records, delete_inactive_record, fetch_data, filter_choices,
-    fault_description_candidate_count, detailed_description_candidate_count,
-    enrichment_candidate_count, get_detailed_description, get_internal_sat_orders, inactive_tracking_candidate_count, init_db,
-    replace_priority_snapshot, update_priority_expiration,
+    fetch_data, filter_choices,
+    information_counts, get_detailed_description, get_internal_sat_orders, init_db,
+    is_inactive_record, next_inactive_expiry, replace_priority_snapshot, update_priority_expiration,
+    status_read_results,
 )
 from login_guard import MaximoConnectionError, MaximoConnectionPaused, connection_health
 from maximo_client import EdgeHeadlessStartError, REPAIR_REPORT_STATUSES, background_edge_status, cleanup_edge_profile, open_ot, verify_credentials
-from updater import enrich_fault_descriptions, reconcile_inactive_tracking, run_update
+from updater import read_workorder_information, run_update
 from search_filters import load_profiles, save_profiles
 from update_checker import UpdateDownloadCancelled, download_release_asset, fetch_latest_release, format_version_tag, is_newer
 from update_installer import distributed_executable, start_update
@@ -202,6 +202,57 @@ def _style_tracking_item(item, enabled, default_color, cache=None):
         item.setForeground(foreground);item.setBackground(QBrush());item.setFont(font)
     else:
         item.setForeground(default_color);item.setBackground(QBrush());item.setFont(QFont())
+
+
+def _presence_tooltip(last_check):
+    """Meaning of «Activo» plus when MD last read the OT's status (not the listing sighting)."""
+    try:
+        checked = datetime.fromisoformat(last_check).strftime("%d/%m/%Y %H:%M") if last_check else "nunca"
+    except (TypeError, ValueError):
+        checked = "nunca"
+    return ("Prioridad: marcada en el informe local vigente y todavía activa en Maximo.\n\n"
+            "Activo en Maximo: la última observación (listado o lectura de la ficha) indica que la OT sigue abierta. "
+            "Puede estar fuera de tu listado.\n"
+            "No activo en Maximo: CLOSE o CAN, o ha salido del listado sin que se haya comprobado que siga abierta.\n"
+            "Estado desconocido: todavía no se ha comprobado.\n\n"
+            f"Última comprobación: {checked}")
+
+
+CHECKED_OUTSIDE_TOOLTIP = "Comprobada en Maximo, fuera del listado"
+CHECKED_OUTSIDE_ROLE = Qt.UserRole + 3
+
+
+def _column_time(value):
+    """Date format of the «Última vez visto» column; an unreadable text is shown as it is."""
+    if not value:
+        return ""
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is not None:
+            moment = moment.astimezone().replace(tzinfo=None)
+        return moment.strftime("%d/%m/%Y %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return str(value)
+
+
+def _last_seen_text(last_seen, last_check, checked_outside):
+    """Text of the cell and whether it is a direct check rather than a listing sighting.
+
+    Presentation only: the stored Ultima_vez_visto is never replaced. `checked_outside` comes
+    from db.CHECKED_OUTSIDE_LISTING, the same rule that queues the verified-outside-listing rows."""
+    if checked_outside and last_check:
+        return _column_time(last_check), True
+    return _column_time(last_seen), False
+
+
+def _style_checked_outside_item(item, colors=None):
+    colors = colors or ACTIVE_COLORS
+    font = item.font()
+    font.setItalic(True)
+    item.setFont(font)
+    item.setForeground(QColor(checked_outside_color(colors)))
+    item.setToolTip(CHECKED_OUTSIDE_TOOLTIP)
+    item.setData(CHECKED_OUTSIDE_ROLE, True)
 
 
 def _style_presence_item(item, active, priority, enabled, cache=None):
@@ -750,11 +801,17 @@ class AdvancedFiltersDialog(QDialog):
             box.setSelectionMode(QListWidget.MultiSelection)
             box.setMinimumHeight(180)
             self.lists[key] = box
-            for value in choices[key]:
-                item = QListWidgetItem(value or "(Sin valor)")
+            selected = state.get(key, [])
+            available = set(choices[key])
+            # Keep applied filters editable even if all matching OT are now hidden.
+            for value in dict.fromkeys([*choices[key], *selected]):
+                text = value or "(Sin valor)"
+                if value not in available:
+                    text += " (sin resultados)"
+                item = QListWidgetItem(text)
                 item.setData(Qt.UserRole, value)
                 box.addItem(item)
-                item.setSelected(value in state.get(key, []))
+                item.setSelected(value in selected)
             form.addWidget(QLabel(label), 2, column)
             form.addWidget(box, 3, column)
         layout.addLayout(form)
@@ -807,9 +864,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         if (ACTIVE_THEME, ACTIVE_PROFILE, ACTIVE_FONT_PREFERENCE, ACTIVE_CUSTOM_LEGIBILITY) != (_resolve_theme(self.cfg.theme), self.cfg.legibility_profile, self.cfg.font_family, self.cfg.legibility_custom):
             apply_application_theme(QApplication.instance(), self.cfg.theme, self.cfg.legibility_profile, self.cfg.font_family, self.cfg.legibility_custom)
         self.update_lock = JobCounter()
-        self.reconcile_lock = JobCounter()
-        self.fault_description_lock = JobCounter()
-        self.enrichment_cancel_event = threading.Event()
+        self.information_lock = JobCounter()
+        self._information_events = []
         self.pool = QThreadPool.globalInstance()
         self._running_tasks = set()
         self._coordinated_threads = set()
@@ -839,6 +895,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self._column_width_save_timer.timeout.connect(self._save_column_widths)
         self.auto_timer = QTimer(self)
         self.auto_timer.timeout.connect(lambda: self.update_now(automatic=True))
+        self._inactive_timer = QTimer(self)
+        self._inactive_timer.setSingleShot(True)
+        self._inactive_timer.setTimerType(Qt.PreciseTimer)
+        self._inactive_timer.timeout.connect(self._refresh_inactive_visibility)
         self.close_progress.connect(self._set_close_progress)
         self.close_finished.connect(self._finish_close)
         self.app_download_progress.connect(self._set_app_download_progress)
@@ -1047,17 +1107,15 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
 
         self.maximo_menu_button = add_menu('Maximo')
         maximo_menu = self.maximo_menu_button.menu()
-        maximo_menu.aboutToShow.connect(self._refresh_reconciliation_summary)
-        maximo_menu.aboutToShow.connect(self._refresh_fault_description_summary)
+        maximo_menu.aboutToShow.connect(self._refresh_information_summary)
         update_action = maximo_menu.addAction('Actualizar Maximo', lambda: self.update_now())
         maximo_menu.aboutToShow.connect(
             lambda: update_action.setEnabled(not getattr(self, '_list_update_pending', False))
         )
         maximo_menu.addSeparator()
-        self.reconcile_run_action = maximo_menu.addAction('Revisar OTs no activas', self.start_priority_reconcile)
-        self.fault_run_action = maximo_menu.addAction('Completar información de OTs', self.start_priority_fault_descriptions)
-        self.fault_cancel_action = maximo_menu.addAction('Cancelar lectura de información', self.cancel_fault_descriptions)
-        self.fault_cancel_action.setEnabled(False)
+        self.information_run_action = maximo_menu.addAction('Completar información de OT', self.start_priority_information)
+        self.information_cancel_action = maximo_menu.addAction('Cancelar lectura de información', self.cancel_information)
+        self.information_cancel_action.setEnabled(False)
         maximo_menu.addSeparator()
         report_action = maximo_menu.addAction('Reportar un problema', self.report_shared_problem)
         report_action.setEnabled(bool(self.cfg.shared_cache_root))
@@ -1177,8 +1235,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                 return False
         self.pages.setCurrentIndex(page)
         if page == 1:
-            self._refresh_reconciliation_summary()
-            self._refresh_fault_description_summary()
+            self._refresh_information_summary()
             # Esta página puede haber estado oculta al calcularse por primera
             # vez; ahora sí conocemos el ancho final del panel principal.
             QTimer.singleShot(0, self._update_settings_content_width)
@@ -1287,7 +1344,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         header.resizeFinished.connect(self._schedule_column_width_save)
         for column, width in enumerate(self.default_column_widths):
             header.resizeSection(column, width)
-        self._apply_table_column_visibility(self.cfg.fault_descriptions_enabled)
+        self._apply_table_column_visibility(self.cfg.full_information)
         self._column_widths = self._current_column_widths()
         self._workorder_selector = WorkorderSelection(
             self.table, self, compact=True, tracking_column=self.columns.index('Seguimiento')
@@ -1331,7 +1388,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         def sync_actions():
             for index, action in enumerate(actions):
                 name = self.columns[index]
-                available = name != "Avería" or self.cfg.fault_descriptions_enabled
+                available = name != "Avería" or self.cfg.full_information
                 action.setChecked(not self.table.isColumnHidden(index))
                 action.setEnabled(name != "OT" and available)
                 action.setToolTip(
@@ -1358,9 +1415,9 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             return
         old_detail_column = self._detail_column()
         self.cfg.table_hidden_columns = preferences
-        self._apply_table_column_visibility(self.cfg.fault_descriptions_enabled)
+        self._apply_table_column_visibility(self.cfg.full_information)
         self._fit_columns_to_viewport()
-        if self.cfg.detailed_descriptions_enabled and old_detail_column != self._detail_column():
+        if self.cfg.full_information and old_detail_column != self._detail_column():
             self.refresh_table()
         save_config(self.cfg)
 
@@ -1740,30 +1797,50 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self.repair_extension_check.toggled.connect(self.repair_mode_combo.setEnabled)
 
 
-        self.maintenance_card = QGroupBox("Mantenimiento")
-        mform = QFormLayout(self.maintenance_card)
-        self.reconcile_check = QCheckBox("Actualizar estados de OT no activas en segundo plano")
-        self.batch_spin = DecoratedSpinBox(); self.batch_spin.setRange(1, 100); self.batch_spin.setSuffix(" OT")
-        self.reconcile_pending_label = QLabel(); self.reconcile_pending_label.setObjectName("filterHint")
-        clean = QPushButton("Eliminar registros no activos…", objectName="danger")
-        clean.clicked.connect(self.delete_all_inactive)
-        mform.addRow("", self.reconcile_check); mform.addRow("Tamaño de lote", self.batch_spin)
-        mform.addRow("Pendientes", self.reconcile_pending_label); mform.addRow(clean)
+        self.inactive_card = QGroupBox("OT que ya no aparecen en Maximo")
+        inactive_form = QFormLayout(self.inactive_card)
+        self.inactive_visibility_combo = QComboBox()
+        self.inactive_visibility_combo.addItem("Seguir mostrando", "show")
+        self.inactive_visibility_combo.addItem("Ocultar de inmediato", "hide")
+        self.inactive_visibility_combo.addItem("Ocultar tras un plazo", "grace")
+        self.inactive_grace_spin = DecoratedSpinBox()
+        self.inactive_grace_spin.setRange(1, MAX_INACTIVE_GRACE_HOURS)
+        self.inactive_grace_spin.setSuffix(" h")
+        self.inactive_grace_spin.setEnabled(False)
+        self.inactive_visibility_combo.currentIndexChanged.connect(
+            lambda: self.inactive_grace_spin.setEnabled(self.inactive_visibility_combo.currentData() == "grace"))
+        inactive_hint = QLabel(
+            "El plazo empieza cuando MD detecta que la OT ya no aparece en Maximo. "
+            "Para OT antiguas sin fecha de detección se usa la última vez que se vieron. "
+            "Sin fecha válida se ocultan de inmediato. Los datos se conservan. "
+            "Las OT ocultas pueden seguir en conciliación y en operaciones de almacén.",
+            objectName="filterHint")
+        inactive_hint.setWordWrap(True)
+        inactive_form.addRow("En el listado", self.inactive_visibility_combo)
+        inactive_form.addRow("Plazo de gracia", self.inactive_grace_spin)
+        inactive_form.addRow(inactive_hint)
 
-        self.fault_descriptions_card = QGroupBox("Información ampliada de OT")
-        fault_form = QFormLayout(self.fault_descriptions_card)
-        self.fault_descriptions_check = QCheckBox("Obtener y mostrar descripción de avería")
-        self.fault_descriptions_check.toggled.connect(self._update_fault_description_controls)
-        self.detailed_descriptions_check = QCheckBox("Obtener descripciones detalladas de OT")
-        self.detailed_descriptions_check.toggled.connect(self._update_fault_description_controls)
-        self.fault_batch_spin = DecoratedSpinBox(); self.fault_batch_spin.setRange(1, 100); self.fault_batch_spin.setSuffix(" OT")
-        self.fault_pending_label = QLabel(); self.fault_pending_label.setObjectName("filterHint")
-        fault_form.addRow("", self.fault_descriptions_check)
-        fault_form.addRow("", self.detailed_descriptions_check)
-        fault_form.addRow("Tamaño de lote", self.fault_batch_spin)
-        fault_form.addRow("Pendientes de avería", self.fault_pending_label)
-        self.detail_pending_label = QLabel(objectName="filterHint")
-        fault_form.addRow("Pendientes de detalle", self.detail_pending_label)
+        self.information_card = QGroupBox("Información de OT")
+        info_form = QFormLayout(self.information_card)
+        self.information_combo = QComboBox()
+        for label, preset in (("Desactivada", "off"), ("Estado", "status"), ("Completa", "full")):
+            self.information_combo.addItem(label, preset)
+        self.information_batch_spin = DecoratedSpinBox()
+        self.information_batch_spin.setRange(1, 100)
+        self.information_batch_spin.setSuffix(" OT")
+        self.information_combo.currentIndexChanged.connect(self._update_information_controls)
+        self.information_pending_label = QLabel(objectName="filterHint")
+        self.information_pending_label.setWordWrap(True)
+        info_hint = QLabel(
+            "Estado comprueba las OT de estado desconocido o fuera del listado y resuelve si siguen activas. Completa añade avería y descripción detallada "
+            "y rellena las que faltan en las OT activas. Se esperan 24 horas entre intentos. "
+            "El lote limita las consultas a Maximo. Puedes actualizar una selección en cualquier modo.",
+            objectName="filterHint")
+        info_hint.setWordWrap(True)
+        info_form.addRow("Lectura automática", self.information_combo)
+        info_form.addRow("Tamaño de lote", self.information_batch_spin)
+        info_form.addRow("Pendientes", self.information_pending_label)
+        info_form.addRow(info_hint)
 
         self.priorities_card = QGroupBox("Prioridades locales")
         priority_form = QFormLayout(self.priorities_card)
@@ -1850,8 +1927,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self._add_settings_tab('General',
             (self.access_card, self.app_updates_card), (self.appearance_card,))
         self._add_settings_tab('Datos y sincronización',
-            (self.sync_card, self.shared_cache_card, self.maintenance_card, self.paths_card),
-            (self.fault_descriptions_card, self.priorities_card))
+            (self.sync_card, self.shared_cache_card, self.paths_card),
+            (self.inactive_card, self.information_card, self.priorities_card))
         self._add_settings_tab('Técnico y extensión',
             (self.edge_extension_card,), (self.printing_card, self.technician_sat_card))
         self._add_settings_tab('Almacén', (self.warehouse_card,), ())
@@ -2048,11 +2125,31 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             "Ocultar ubicaciones técnicas" if visible else "Mostrar ubicaciones técnicas"
         )
 
+    def _refresh_inactive_visibility(self):
+        if not self._closing:
+            self.refresh_choices()
+            self.refresh_table()
+
     def refresh_choices(self):
-        choices = filter_choices()
+        hours = self.cfg.inactive_hours
+        self._inactive_timer.stop()
+        self._inactive_expiry = next_inactive_expiry(hours)
+        if self._inactive_expiry is not None:
+            # The boundary is inclusive. Keep long delays within QTimer's signed int range.
+            delay = int((self._inactive_expiry - time.time()) * 1000) + 1
+            self._inactive_timer.start(max(1, min(delay, 2_147_483_647)))
+        choices = filter_choices(inactive_hours=hours)
         self.filter_choices_cache = choices
-        self.client_combo.set_options(choices["clients"], self.client_combo.selected_values())
+        self._set_client_filter(self.client_combo.selected_values())
         self._set_repair_origin_projects(self.repair_origin_projects.selected_values())
+
+    def _set_client_filter(self, selected):
+        clients = self.filter_choices_cache["clients"]
+        missing = [client for client in selected if client not in clients]
+        if missing and self.cfg.inactive_hours is not None:
+            # A hidden client's saved search must not turn into a search across all clients.
+            self.advanced_state = {**self.advanced_state, "clients": [*self.advanced_state["clients"], *missing]}
+        self.client_combo.set_options(clients, selected)
 
     def _set_repair_origin_projects(self, selected):
         known_projects = getattr(self, "filter_choices_cache", {}).get("clients", ())
@@ -2102,7 +2199,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             self.search_by_combo.setCurrentIndex(max(0, self.search_by_combo.findData(profile["search_by"])))
         self.advanced_state = profile["advanced"]
         selected_clients = [] if profile["advanced"]["clients"] else ([profile["client"]] if profile["client"] != "Todos" else [])
-        self.client_combo.set_options(self.filter_choices_cache["clients"], selected_clients)
+        self._set_client_filter(selected_clients)
         self.refresh_table()
 
     def save_current_profile(self):
@@ -2184,7 +2281,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         try:
             filters = self.effective_advanced_filters()
             rows = fetch_data(self.search_edit.text(), self.search_field(), "Todos", filters,
-                              include_sync=True, include_fault=True, include_detail=True)
+                              include_sync=True, include_fault=True, include_detail=True, include_check=True,
+                              include_outside=True, inactive_hours=self.cfg.inactive_hours)
         except ValueError as exc:
             QMessageBox.warning(self, "Filtros", str(exc)); return
         linked_ot = getattr(self, "_deep_link_ot", "")
@@ -2207,10 +2305,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             value = str(row[2] or "").strip()
             return (0, int(value)) if value.isdigit() else (1, value)
         rows.sort(key=ot_sort_key, reverse=True)
-        self._apply_table_column_visibility(self.cfg.fault_descriptions_enabled)
+        self._apply_table_column_visibility(self.cfg.full_information)
         detail_column = self._detail_column()
-        snapshot = (tuple(rows), frozenset(priority_ots), self.cfg.fault_descriptions_enabled,
-                    self.cfg.detailed_descriptions_enabled, detail_column,
+        snapshot = (tuple(rows), frozenset(priority_ots), self.cfg.full_information,
+                    detail_column,
                     tuple(tuple(order.values()) for order in sat_orders))
         filter_key = (self.search_edit.text(), self.search_field(), repr(filters))
         same_filter = getattr(self, '_table_filter_key', None) == filter_key
@@ -2245,17 +2343,18 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                 self.table.setRowCount(len(rows))
                 for index, raw in enumerate(rows):
                     active, last_seen, *data = raw
+                    checked_outside = bool(data.pop())
+                    last_check = data.pop()
                     has_detail = bool(data.pop())
                     fault_description = data.pop()
                     is_priority = active == 1 and str(raw[2] or "") in priority_ots
                     status = "▲ Prioridad · ✓ Activo en Maximo" if is_priority else "✓ Activo en Maximo" if active == 1 else "× No activo en Maximo" if active == 0 else "? Estado desconocido"
-                    try: last_seen = datetime.fromisoformat(last_seen).strftime("%d/%m/%Y %H:%M") if last_seen else ""
-                    except (TypeError, ValueError): pass
+                    last_seen, shows_check = _last_seen_text(last_seen, last_check, checked_outside)
                     values = [status, *data, last_seen, fault_description]
                     for column, value in enumerate(values):
                         item = QTableWidgetItem(str(value or "")); item.setData(Qt.UserRole, raw[2])
                         item.setForeground(colors["text" if active == 1 else "inactive"])
-                        if column == detail_column and has_detail and self.cfg.detailed_descriptions_enabled:
+                        if column == detail_column and has_detail and self.cfg.full_information:
                             item.setIcon(detail_icon)
                             item.setToolTip("Descripción detallada disponible. Doble clic para verla.")
                         if column == self.columns.index("Seguimiento"):
@@ -2265,8 +2364,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                                 item.setIcon(sat_icon)
                             _style_tracking_item(item, self.tracking_colors_check.isChecked(),
                                 colors["text" if active == 1 else "inactive"], tracking_colors)
+                        if column == self.columns.index("Última vez visto") and shows_check:
+                            _style_checked_outside_item(item)
                         if column == 0:
-                            item.setToolTip("Prioridad: marcada en el informe local vigente y todavía activa en Maximo.\n\nActivo en Maximo: aparece en el listado de reparaciones y recibe actualizaciones.\nNo activo en Maximo: ya no aparece en ese listado y no recibe nuevas actualizaciones.")
+                            item.setToolTip(_presence_tooltip(last_check))
                             _style_presence_item(item,active,is_priority,self.tracking_colors_check.isChecked(),tracking_colors)
                             item.setData(Qt.UserRole + 1, is_priority)
                             item.setData(Qt.UserRole + 2, active)
@@ -2313,6 +2414,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                             item.setForeground(colors["text" if active == 1 else "inactive"])
                             if column == detail_column and not item.icon().isNull():
                                 item.setIcon(detail_icon)
+                            if item.data(CHECKED_OUTSIDE_ROLE):
+                                _style_checked_outside_item(item)
                     _style_presence_item(status,active,priority,self.tracking_colors_check.isChecked(),tracking_colors)
                     tracking = self.table.item(row, self.columns.index("Seguimiento"))
                     if tracking is not None:
@@ -2328,14 +2431,19 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
     def warehouse_row_updated(self, ot, tracking):
         """Refresh a verified operation without rebuilding thousands of unchanged rows."""
         self._table_snapshot = None
-        self._refresh_reconciliation_summary()
+        self._refresh_information_summary()
         try:
             allowed = {str(row[0]): str(row[6] or '') for row in fetch_data(
-                self.search_edit.text(), self.search_field(), "Todos", self.effective_advanced_filters())}
+                self.search_edit.text(), self.search_field(), "Todos", self.effective_advanced_filters(),
+                inactive_hours=self.cfg.inactive_hours)}
             choices = self.filter_choices_cache['tracking']
             if tracking not in choices:
-                choices.append(tracking)
-                choices.sort()
+                if self.cfg.inactive_hours is not None and ot not in allowed:
+                    # The search may exclude a visible OT, or this OT may be hidden.
+                    self.refresh_choices()
+                else:
+                    choices.append(tracking)
+                    choices.sort()
             row = next((r for r in range(self.table.rowCount())
                         if self.table.item(r, 1) and self.table.item(r, 1).text() == ot), None)
             if row is None:
@@ -2474,7 +2582,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             lambda checked=False, ots=context_ots: self.copy_rows(ots))
         row_copy.setToolTip("Copia las columnas visibles con encabezados, en formato de tabla para Excel o correo.")
         menu.addSeparator()
-        if self.cfg.detailed_descriptions_enabled and get_detailed_description(ot)[0]:
+        if self.cfg.full_information and get_detailed_description(ot)[0]:
             menu.addAction("Ver descripción detallada", lambda: self.show_detailed_description(ot))
         if get_internal_sat_orders(ot):
             sat_action=menu.addAction('Ver OT de SAT interno vinculada',lambda:self.show_internal_sat_orders(ot))
@@ -2482,7 +2590,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         information_action = menu.addAction("Actualizar datos desde Maximo" +
             (f" ({len(context_ots)} OT)" if len(context_ots) > 1 else ""),
             lambda checked=False, ots=context_ots: self.refresh_selected_information(ots))
-        information_action.setToolTip("Consultar Seguimiento, avería y descripción ampliada de las OTs seleccionadas, aunque ya estén guardados. No modifica la OT en Maximo.")
+        information_action.setToolTip("Consultar Seguimiento, fecha del cambio, avería y descripción ampliada de las OTs seleccionadas, aunque ya estén guardados, y comprobar si siguen activas en Maximo aunque no salgan en tu listado. No modifica la OT en Maximo.")
         menu.addAction("Abrir OT en Maximo", lambda: self.open_ot_for_row(row))
         tracking = self.table.item(row, 7).text().strip().upper()
         report_enabled = tracking in REPAIR_REPORT_STATUSES
@@ -2494,8 +2602,6 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             reason = f"No disponible en el estado «{tracking or 'desconocido'}». Actualiza Maximo cuando la OT pase a ISSUE/DAR SALIDA o CLOSE."
             print_action.setToolTip(reason)
             pdf_action.setToolTip(reason)
-        if self.table.item(row, 0).text() == "○ No activo":
-            menu.addAction("Eliminar registro local…", lambda: self.delete_inactive(ot))
         self.add_role_action_menus(menu)
         try:menu.exec(self.table.viewport().mapToGlobal(position))
         finally:self._workorder_selector.clear_context()
@@ -2510,15 +2616,6 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             return
         QApplication.clipboard().setMimeData(mime)
         self.status.showMessage(f"{len(rows)} fila{'s' if len(rows)!=1 else ''} copiada{'s' if len(rows)!=1 else ''} con encabezados.", 4000)
-
-    def delete_inactive(self, ot):
-        if QMessageBox.question(self, "Eliminar registro", f"¿Eliminar la OT no activa {ot} de la base local?") == QMessageBox.Yes:
-            delete_inactive_record(ot); self.refresh_table(); self._refresh_reconciliation_summary()
-
-    def delete_all_inactive(self):
-        count = sum(1 for row in range(self.table.rowCount()) if self.table.item(row, 0).text() == "○ No activo")
-        if QMessageBox.question(self, "Eliminar registros", f"¿Eliminar todos los registros no activos?\n\nSe eliminarán de la base local.") == QMessageBox.Yes:
-            deleted = delete_all_inactive_records(); self.refresh_table(); self._refresh_reconciliation_summary(); self.status.showMessage(f"{deleted} registros no activos eliminados.", 5000)
 
     def _start_task(self, function, completed, failed=None, progress=None, coordinated=False,
                     edge_start_failed=None):
@@ -2635,15 +2732,12 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                 "last_update": getattr(self, "_diagnostic_last_update", None),
                 "edge": background_edge_status(self.cfg.background_edge_mode)[0],
             }
-            include_fault = self.cfg.fault_descriptions_enabled
-            include_detail = self.cfg.detailed_descriptions_enabled
+            preset = self.cfg.information_preset
 
         def run():
             if snapshot is not None:
-                snapshot["pending"] = {
-                    "reconciliation": inactive_tracking_candidate_count(),
-                    "enrichment": enrichment_candidate_count(include_fault, include_detail),
-                }
+                historical, active = information_counts(preset)
+                snapshot["pending"] = {"reconciliation": historical, "enrichment": active}
             return diagnostics.publish(roots, snapshot)
 
         def completed(_pending):
@@ -2739,8 +2833,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             if changed or history.get("inserted") or history.get("fields"):
                 self.refresh_choices()
                 self.refresh_table()
-                self._refresh_reconciliation_summary()
-                self._refresh_fault_description_summary()
+                self._refresh_information_summary()
 
         def run():
             try:
@@ -2880,8 +2973,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             new, changed = result
             self._diagnostic_last_update = datetime.now().astimezone().isoformat()
             diagnostics.observe({"event": "list_updated", "new": new, "updated": changed})
-            self._refresh_reconciliation_summary()
-            self._refresh_fault_description_summary()
+            self._refresh_information_summary()
             self.refresh_choices()
             self.refresh_table()
             sync_summary = (
@@ -2891,11 +2983,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             if self._closing:
                 self.status.showMessage(sync_summary)
                 return
-            self.status.showMessage(sync_summary + " · Conciliación en segundo plano…")
-            self.start_background_reconcile(
-                sync_summary,
-                after=lambda summary: self.start_background_fault_descriptions(summary),
-            )
+            self.status.showMessage(sync_summary)
+            self.start_background_information(sync_summary)
         def failed(error):
             set_list_update_busy(self,False)
             self.status.finish_progress()
@@ -2918,162 +3007,51 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             if self._list_update_pending:failed(str(exc))
             else:raise
 
-    def start_background_reconcile(self, sync_summary=None, after=None):
-        if self._closing:
+    def _refresh_information_summary(self):
+        if not hasattr(self, "information_pending_label"):
             return
-        pause = connection_health.snapshot()
-        if pause and not self.cfg.shared_cache_root:
-            self.status.showMessage(pause.reason)
-            return
-        if not self.cfg.reconciliation_enabled:
-            if after:
-                after(sync_summary)
-            return
-        if self.reconcile_lock.locked() or not self.reconcile_lock.acquire(False):
-            if sync_summary:
-                self.status.showMessage(sync_summary + " · Conciliación ya en curso.")
-            if after:
-                after(sync_summary)
-            return
-        batch = self.cfg.reconciliation_batch_size
-        if not sync_summary:
-            self.status.showMessage(f"Revisando hasta {batch} OT históricas en segundo plano…")
-        def done(changed):
-            self.reconcile_lock.release()
-            if changed:
-                self.refresh_table()
-            self._refresh_reconciliation_summary()
-            reconciliation_summary = (
-                "Conciliación: sin cambios" if not changed
-                else f"Conciliación: {changed} seguimientos actualizados"
-            )
-            combined_summary = f"{sync_summary} · {reconciliation_summary}" if sync_summary else reconciliation_summary
-            self.status.showMessage(combined_summary)
-            if after:
-                after(combined_summary)
-        def failed(error):
-            self.reconcile_lock.release()
-            self._refresh_reconciliation_summary()
-            logging.warning("Conciliación fallida: %s", error)
-            combined_summary = f"{sync_summary} · Conciliación fallida; consulta el log." if sync_summary else "La conciliación falló; consulta el log."
-            self.status.showMessage(combined_summary)
-            if after:
-                after(combined_summary)
-        self._start_task(
-            lambda report: reconcile_inactive_tracking(limit=batch, progress_callback=report),
-            done, failed, progress=lambda *_: self._refresh_pending_during_task(reconcile=True),
-            coordinated=True,
-        )
+        preset = self.cfg.information_preset
+        pending = sum(information_counts(preset))
+        self.information_pending_label.setText(
+            "Lectura automática desactivada." if preset == "off" else f"{pending} OT pendientes de revisar.")
+        if hasattr(self, "information_run_action"):
+            self.information_run_action.setText(f"Completar información de OT ({pending})")
+            self.information_run_action.setEnabled(pending > 0 and not self.information_lock.locked())
 
-    def _refresh_pending_during_task(self, *, reconcile=False, information=False):
-        # The workers report after processing each OT. Count committed rows only
-        # while the user can see the settings, and refresh again at completion.
-        if self._closing or self.pages.currentIndex() != 1:
-            return
-        if reconcile:
-            self._refresh_reconciliation_summary()
-        if information:
-            self._refresh_fault_description_summary()
-
-    def _refresh_fault_description_summary(self):
-        if not hasattr(self, "fault_pending_label"):
-            return
-        self.fault_run_action.setEnabled(
-            self.cfg.fault_descriptions_enabled or self.cfg.detailed_descriptions_enabled
-        )
-        pending = fault_description_candidate_count()
-        detail_pending = detailed_description_candidate_count()
-        pending_ots = enrichment_candidate_count(
-            self.cfg.fault_descriptions_enabled, self.cfg.detailed_descriptions_enabled
-        )
-        self.fault_run_action.setText(f"Completar información de OTs ({pending_ots})")
-        self.detail_pending_label.setText(
-            f"{detail_pending} OT activas pendientes de comprobar."
-            if self.cfg.detailed_descriptions_enabled else
-            f"Desactivado. {detail_pending} OT activas pendientes."
-        )
-        if self.cfg.fault_descriptions_enabled:
-            self.fault_pending_label.setText(f"{pending} OT activas pendientes de completar.")
-        else:
-            self.fault_pending_label.setText(
-                f"Desactivado. Hay {pending} OT activas pendientes de completar."
-            )
-
-    def _refresh_reconciliation_summary(self):
-        if not hasattr(self, "reconcile_pending_label"):
-            return
-        pending = inactive_tracking_candidate_count()
-        if hasattr(self, "reconcile_run_action"):
-            self.reconcile_run_action.setText(f"Revisar OTs no activas ({pending})")
-        if self.cfg.reconciliation_enabled:
-            self.reconcile_pending_label.setText(f"{pending} OT no activas pendientes de revisar.")
-        else:
-            self.reconcile_pending_label.setText(
-                f"Desactivado. Hay {pending} OT no activas pendientes de revisar."
-            )
-
-    def _update_fault_description_controls(self):
-        enabled = self.fault_descriptions_check.isChecked() or self.detailed_descriptions_check.isChecked()
-        self.fault_batch_spin.setEnabled(enabled)
+    def _update_information_controls(self):
+        preset = self.information_combo.currentData()
+        self.information_batch_spin.setEnabled(preset != "off")
         if hasattr(self, "table"):
-            self._apply_table_column_visibility(self.fault_descriptions_check.isChecked())
+            self._apply_table_column_visibility(preset == "full")
             QTimer.singleShot(0, self._fit_columns_to_viewport)
 
-    def cancel_fault_descriptions(self):
-        if self.fault_description_lock.locked():
-            self.enrichment_cancel_event.set()
-            self.fault_cancel_action.setEnabled(False)
-            self.status.showMessage("Cancelando lectura de OT…")
+    def cancel_information(self):
+        for event in self._information_events:
+            event.set()
+        self.information_cancel_action.setEnabled(False)
+        self.status.showMessage("Cancelando lectura de OT…")
 
-    def start_background_fault_descriptions(self, sync_summary=None):
-        """Enriquece en segundo plano solo las OT activas sin avería local."""
-        if self._closing:
+    def start_background_information(self, sync_summary=None):
+        if self._closing or self.cfg.information_preset == "off" or self.information_lock.locked():
             return
         pause = connection_health.snapshot()
         if pause and not self.cfg.shared_cache_root:
             self.status.showMessage(pause.reason)
             return
-        if self.fault_description_lock.locked():
-            return
-        if not (self.cfg.fault_descriptions_enabled or self.cfg.detailed_descriptions_enabled) or not self.update_lock.acquire(False):
-            return
-        if not self.fault_description_lock.acquire(False):
-            self.update_lock.release()
-            return
-        cancel_event = threading.Event()
-        self.enrichment_cancel_event = cancel_event
-        self.fault_cancel_action.setEnabled(True)
-        batch = self.cfg.fault_description_batch_size
-        if sync_summary:
-            self.status.showMessage(sync_summary + " · Completando información de OT en segundo plano…")
-        else:
-            self.status.showMessage(f"Completando información de hasta {batch} OT…")
+        self._start_information(AUTOMATIC, sync_summary=sync_summary)
 
-        def done(completed):
-            cancelled = cancel_event.is_set()
-            self.fault_description_lock.release(); self.update_lock.release()
-            self.fault_cancel_action.setEnabled(self.fault_description_lock.locked())
-            if completed:
-                self.refresh_table()
-            self._refresh_fault_description_summary()
-            detail = (f"Lectura cancelada: {completed} campos guardados" if cancelled else
-                      "Información ampliada: sin pendientes nuevas" if not completed else
-                      f"Información ampliada: {completed} campos completados")
-            self.status.showMessage(f"{sync_summary} · {detail}" if sync_summary else detail)
-
-        def failed(error):
-            self.fault_description_lock.release(); self.update_lock.release()
-            self.fault_cancel_action.setEnabled(self.fault_description_lock.locked())
-            logging.warning("Enriquecimiento de averías falló: %s", error)
-            self._refresh_fault_description_summary()
-            self.status.showMessage(f"{sync_summary} · Información ampliada: error; consulta el log." if sync_summary else "No se pudo completar la información de OT; consulta el log.")
-
-        self._start_task(lambda report: enrich_fault_descriptions(
-            limit=batch, include_fault=self.cfg.fault_descriptions_enabled,
-            include_detail=self.cfg.detailed_descriptions_enabled,
-            cancel_event=cancel_event, progress_callback=report), done, failed,
-            progress=lambda *_: self._refresh_pending_during_task(information=True),
-            coordinated=True)
+    def start_priority_information(self):
+        if self._closing or self.information_lock.locked() or not self._credentials_ready():
+            return
+        count = sum(information_counts(self.cfg.information_preset))
+        if not count:
+            QMessageBox.information(self, "Información de OT", "No hay OT pendientes de revisar.")
+            return
+        batch = min(count, self.cfg.information_batch_size)
+        if QMessageBox.question(self, "Información de OT",
+                f"Hay {count} OT pendientes. Se consultarán hasta {batch} en Maximo. "
+                "También se aprovecharán los datos compartidos.\n\n¿Continuar?") == QMessageBox.Yes:
+            self._start_information(MANUAL)
 
     def refresh_selected_information(self, ots):
         if self._closing or not self._credentials_ready():
@@ -3081,133 +3059,81 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         if getattr(self, '_manual_information_pending', False):
             self.status.showMessage("Ya hay una actualización manual de información solicitada.", 7000)
             return
-        ots = tuple(dict.fromkeys(str(ot).strip() for ot in ots if str(ot).strip()))
-        if not ots:
-            return
-        self._manual_information_pending = True
+        selected = tuple(dict.fromkeys(str(ot).strip() for ot in ots if str(ot).strip()))
+        if selected:
+            self._start_information(MANUAL, selected=selected)
+
+    def _start_information(self, priority, *, selected=None, sync_summary=None):
+        # A manual selection may preempt the automatic job. Track both until each
+        # releases its own event and counters, including when scheduling fails.
+        preset = self.cfg.information_preset
+        batch = self.cfg.information_batch_size
+        cancel = threading.Event()
+        started = datetime.now().replace(microsecond=0).isoformat()
+        outcomes = {}
+        self._information_events.append(cancel)
         self.update_lock.acquire(False)
-        self.fault_description_lock.acquire(False)
-        cancel_event = threading.Event()
-        self.enrichment_cancel_event = cancel_event
-        self.fault_cancel_action.setEnabled(True)
+        self.information_lock.acquire(False)
+        self.information_cancel_action.setEnabled(True)
+        if selected:
+            self._manual_information_pending = True
+        prefix = f"{sync_summary} · " if sync_summary else ""
+        self.status.showMessage(prefix + (f"Actualizando información de {len(selected)} OT…" if selected else
+                                          f"Completando información de hasta {batch} OT en Maximo…"))
+
         def release():
-            self._manual_information_pending = False
-            self.fault_description_lock.release(); self.update_lock.release()
-            self.fault_cancel_action.setEnabled(self.fault_description_lock.locked())
-            self._refresh_fault_description_summary()
-            self._refresh_reconciliation_summary()
+            if selected:
+                self._manual_information_pending = False
+            self._information_events.remove(cancel)
+            self.information_lock.release()
+            self.update_lock.release()
+            self.information_cancel_action.setEnabled(any(not event.is_set() for event in self._information_events))
+            self._refresh_information_summary()
+
+        def refresh():
+            if self.cfg.inactive_hours is not None:
+                self.refresh_choices()
+            self.refresh_table()
+
         def done(completed):
             release()
             if completed:
-                self.refresh_table()
-            detail = 'cancelada' if cancel_event.is_set() else 'completada'
-            self.status.showMessage(f'Información {detail}: {completed}/{len(ots)*3} campos leídos en {len(ots)} OT.', 10000)
+                refresh()
+            result = "cancelada" if cancel.is_set() else "completada"
+            if selected:
+                detail = f"{completed}/{len(selected) * 3} campos leídos en {len(selected)} OT"
+                try:
+                    results = status_read_results(selected, started, outcomes)
+                except sqlite3.Error:
+                    logging.warning("No se pudo resumir el resultado de la lectura de OT", exc_info=True)
+                    results = []
+                if results:
+                    shown = " · ".join(results[:3]) + (f" · y {len(results) - 3} más" if len(results) > 3 else "")
+                    detail += f" · {shown}"
+            else:
+                detail = f"{completed} campos actualizados" if completed else "sin cambios"
+            self.status.showMessage(f"{prefix}Información de OT {result} · {detail}.")
+
         def failed(error):
             release()
-            # Earlier fields/OTs may already have been committed successfully.
-            self.refresh_table()
-            logging.warning('Actualización manual de información fallida: %s', error)
-            self.status.showMessage('No se pudo completar la lectura. Los campos no leídos conservan su información anterior; consulta el log.', 10000)
-        def progress(current, total, ot):
-            self._refresh_pending_during_task(reconcile=True, information=True)
-            self.status.showMessage(f'Actualizando información: {current}/{total} OT · {ot}')
+            refresh()  # A previous field may already be committed.
+            logging.warning("Lectura de información de OT interrumpida: %s", error)
+            reason = "cancelada" if cancel.is_set() else "interrumpida"
+            self.status.showMessage(f"{prefix}Lectura de OT {reason}. Se conserva la información guardada.", 10000)
 
-        self.status.showMessage(f'Actualizando Seguimiento, avería y descripción ampliada de {len(ots)} OT…')
+        def progress(current, total, ot):
+            if not self._closing and self.pages.currentIndex() == 1:
+                self._refresh_information_summary()
+            if priority == MANUAL:
+                self.status.showMessage(f"Actualizando información: {current}/{total} OT · {ot}")
+
         try:
-            self._start_task(lambda report: enrich_fault_descriptions(
-                limit=None, force_ots=ots, cancel_event=cancel_event,
-                progress_callback=report, job_priority=MANUAL), done, failed,
-                progress=progress,
-                coordinated=True)
+            self._start_task(lambda report: read_workorder_information(
+                preset=preset, limit=batch, force_ots=selected, cancel_event=cancel,
+                progress_callback=report, outcomes=outcomes, job_priority=priority, job_cancel_event=cancel),
+                done, failed, progress=progress, coordinated=True)
         except Exception as exc:
             failed(str(exc))
-
-    def start_priority_fault_descriptions(self):
-        if not self._credentials_ready():
-            return
-        count = enrichment_candidate_count(
-            self.cfg.fault_descriptions_enabled, self.cfg.detailed_descriptions_enabled,
-            minimum_age_hours=None)
-        if not count:
-            QMessageBox.information(self, "Información ampliada", "No hay información ampliada pendiente.")
-            return
-        if QMessageBox.question(
-            self, "Completar información", f"Se revisarán {count} OT activas. La operación puede tardar varios minutos.\n\n¿Continuar?",
-        ) != QMessageBox.Yes:
-            return
-        if not self.update_lock.acquire(False):
-            QMessageBox.information(self, "Información ampliada", "Hay otra tarea de Maximo en curso.")
-            return
-        if not self.fault_description_lock.acquire(False):
-            self.update_lock.release()
-            QMessageBox.information(self, "Información ampliada", "Ya hay una lectura de información ampliada en curso.")
-            return
-        cancel_event = threading.Event()
-        self.enrichment_cancel_event = cancel_event
-        self.fault_cancel_action.setEnabled(True)
-        self.status.showMessage(f"Completando información de {count} OT…")
-
-        def done(completed):
-            cancelled = cancel_event.is_set()
-            self.fault_description_lock.release(); self.update_lock.release()
-            self.fault_cancel_action.setEnabled(self.fault_description_lock.locked())
-            if completed:
-                self.refresh_table()
-            self._refresh_fault_description_summary()
-            if cancelled:
-                self.status.showMessage(f"Lectura cancelada: {completed} campos guardados.", 7000)
-            else:
-                self.status.showMessage(f"Información ampliada: {completed} campos leídos.", 7000)
-                QMessageBox.information(self, "Información ampliada", f"Lectura completada. Campos obtenidos: {completed}.")
-
-        def failed(error):
-            self.fault_description_lock.release(); self.update_lock.release()
-            self.fault_cancel_action.setEnabled(self.fault_description_lock.locked())
-            self._refresh_fault_description_summary()
-            self.status.showMessage("La lectura de información ampliada falló; consulta el detalle.", 7000)
-            if not self._closing:
-                QMessageBox.critical(self, "Información ampliada", error)
-
-        self._start_task(lambda report: enrich_fault_descriptions(
-            limit=None, minimum_age_hours=None, include_fault=self.cfg.fault_descriptions_enabled,
-            include_detail=self.cfg.detailed_descriptions_enabled,
-            cancel_event=cancel_event, progress_callback=report, job_priority=MANUAL),
-            done, failed, progress=lambda *_: self._refresh_pending_during_task(information=True),
-            coordinated=True)
-
-    def _show_priority_reconcile_progress(self, completed, total, ot):
-        self._refresh_pending_during_task(reconcile=True)
-        self.status.showMessage(f"Revisión prioritaria: {completed}/{total} OT · {ot}")
-
-    def start_priority_reconcile(self):
-        if not self._credentials_ready(): return
-        count = inactive_tracking_candidate_count(minimum_age_hours=None)
-        if not count: QMessageBox.information(self, "Mantenimiento", "No hay OT no activas pendientes de revisar."); return
-        if QMessageBox.question(self, "Revisión prioritaria", f"Se revisarán {count} OT. La operación puede tardar varios minutos.\n\n¿Continuar?") != QMessageBox.Yes: return
-        if not self.update_lock.acquire(False): QMessageBox.information(self, "Mantenimiento", "Hay otra tarea de Maximo en curso."); return
-        if not self.reconcile_lock.acquire(False):
-            self.update_lock.release(); QMessageBox.information(self, "Mantenimiento", "Ya hay una revisión en curso."); return
-        self.status.showMessage(f"Revisión prioritaria: iniciando sesión… 0/{count} OT")
-        def done(changed):
-            self.reconcile_lock.release(); self.update_lock.release()
-            if changed:
-                self.refresh_table()
-            self._refresh_reconciliation_summary()
-            self.status.showMessage(f"Revisión prioritaria completada: {changed} seguimientos actualizados.", 7000)
-            if not self._closing:
-                QMessageBox.information(self, "Mantenimiento", f"Revisión completada. Seguimientos actualizados: {changed}.")
-        def failed(error):
-            self.reconcile_lock.release(); self.update_lock.release()
-            self._refresh_reconciliation_summary()
-            self.status.showMessage("La revisión prioritaria falló; consulta el detalle.", 7000)
-            if not self._closing:
-                QMessageBox.critical(self, "Mantenimiento", error)
-        self._start_task(
-            lambda report: reconcile_inactive_tracking(
-                limit=None, minimum_age_hours=None, progress_callback=report, job_priority=MANUAL,
-            ),
-            done, failed, progress=self._show_priority_reconcile_progress, coordinated=True,
-        )
 
     def open_table_cell(self, row, column):
         if column == self.columns.index('Seguimiento'):
@@ -3216,7 +3142,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                 self.show_internal_sat_orders(ot)
                 return
         detail_column = self._detail_column()
-        if column == detail_column and self.cfg.detailed_descriptions_enabled:
+        if column == detail_column and self.cfg.full_information:
             ot = self.selected_ot(row)
             if get_detailed_description(ot)[0]:
                 self.show_detailed_description(ot)
@@ -3279,7 +3205,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         ot = result["ot"]
         try:
             apply_started_workorder(ot)
-            self._refresh_reconciliation_summary()
+            self._refresh_information_summary()
             self.refresh_choices()
             self.refresh_table()
         except Exception:
@@ -3295,7 +3221,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         try:
             if final=='CLOSE':apply_warehouse_status(ot,'CLOSE')
             else:apply_closed_repair(ot)
-            self._refresh_reconciliation_summary()
+            self._refresh_information_summary()
             self.refresh_choices()
             self.refresh_table()
         except Exception:
@@ -3339,6 +3265,9 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         )
         if not path:
             return
+        # A native file dialog can suspend Qt timers while the grace period expires.
+        if self._inactive_expiry is not None and time.time() > self._inactive_expiry:
+            self._refresh_inactive_visibility()
         if not path.lower().endswith(".xlsx"):
             path += ".xlsx"
         header = self.table.horizontalHeader()
@@ -3356,6 +3285,9 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             [self.table.item(row, column).text() if self.table.item(row, column) else "" for column in visible_columns]
             for row in range(self.table.rowCount()) if not self.table.isRowHidden(row)
         ]
+        if not rows:
+            QMessageBox.information(self, "Exportar a Excel", "No hay órdenes que exportar.")
+            return
         scheme_is_development = DEVELOPMENT_MODE
         try:
             count = write_workorders_xlsx(
@@ -3411,6 +3343,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         if found is not None:
             self.table.scrollToItem(self.table.item(found, 1))
             self.status.showMessage(f"Listado filtrado por la OT {ot}.", 7000)
+        elif self.cfg.inactive_hours is not None and is_inactive_record(ot):
+            self.status.showMessage(
+                f"La OT {ot} está oculta por la configuración de OT no activas. "
+                "Puedes mostrarla en Configuración → Datos y sincronización.", 10000)
         else:
             self.status.showMessage(f"La OT {ot} no está en el listado local. No se ha consultado Maximo.", 10000)
 
@@ -3428,9 +3364,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self.shared_cache_status.setText("Pendiente de comprobar" if self.cfg.shared_cache_root else "Desactivada")
         mode_index = self.background_edge_combo.findData(self.cfg.background_edge_mode)
         self.background_edge_combo.setCurrentIndex(max(0, mode_index))
-        self.reconcile_check.setChecked(self.cfg.reconciliation_enabled); self.batch_spin.setValue(self.cfg.reconciliation_batch_size)
-        self.fault_descriptions_check.setChecked(self.cfg.fault_descriptions_enabled)
-        self.detailed_descriptions_check.setChecked(self.cfg.detailed_descriptions_enabled)
+        self._set_combo_value(self.information_combo, self.cfg.information_preset)
+        self.information_batch_spin.setValue(self.cfg.information_batch_size)
+        self._set_combo_value(self.inactive_visibility_combo, self.cfg.inactive_visibility)
+        self.inactive_grace_spin.setValue(self.cfg.inactive_grace_hours)
         self.repair_extension_check.setChecked(self.cfg.repair_extension_enabled)
         self.workorder_start_check.setChecked(self.cfg.workorder_start_enabled)
         self._set_combo_value(self.workorder_start_mode_combo, self.cfg.workorder_start_mode)
@@ -3448,7 +3385,6 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self._set_combo_value(self.repair_origin_mode_combo, self.cfg.repair_origin_mode)
         self._set_repair_origin_projects(self.cfg.repair_origin_projects)
         self.repair_mode_combo.setEnabled(self.cfg.repair_extension_enabled)
-        self.fault_batch_spin.setValue(self.cfg.fault_description_batch_size)
         theme_signals_blocked = self.theme_combo.blockSignals(True)
         self._set_combo_value(self.theme_combo, self.cfg.theme)
         self.theme_combo.blockSignals(theme_signals_blocked)
@@ -3471,9 +3407,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self._set_combo_value(self.priority_renfe_validity, self.cfg.priority_renfe_validity)
         self._refresh_auto_update_summary()
         self._refresh_app_update_block()
-        self._refresh_reconciliation_summary()
-        self._refresh_fault_description_summary()
-        self._update_fault_description_controls()
+        self._refresh_information_summary()
+        self._update_information_controls()
         self._refresh_priorities()
         self._refresh_navigation_icon()
         if hasattr(self, "client_combo"):
@@ -3509,10 +3444,10 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             or self.background_edge_combo.currentData() != self.cfg.background_edge_mode
             or self.shared_cache_path_edit.text().strip() != self.cfg.shared_cache_root
             or self.shared_cache_backup_edit.text().strip() != self.cfg.shared_cache_backup
-            or self.reconcile_check.isChecked() != self.cfg.reconciliation_enabled
-            or self.batch_spin.value() != self.cfg.reconciliation_batch_size
-            or self.fault_descriptions_check.isChecked() != self.cfg.fault_descriptions_enabled
-            or self.detailed_descriptions_check.isChecked() != self.cfg.detailed_descriptions_enabled
+            or self.information_combo.currentData() != self.cfg.information_preset
+            or self.information_batch_spin.value() != self.cfg.information_batch_size
+            or self.inactive_visibility_combo.currentData() != self.cfg.inactive_visibility
+            or self.inactive_grace_spin.value() != self.cfg.inactive_grace_hours
             or self.repair_extension_check.isChecked() != self.cfg.repair_extension_enabled
             or self.workorder_start_check.isChecked() != self.cfg.workorder_start_enabled
             or (self.workorder_start_mode_combo.currentData() or "invalid") != self.cfg.workorder_start_mode
@@ -3528,7 +3463,6 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             or self.repair_clean_resources_check.isChecked() != self.cfg.repair_clean_resources_enabled
             or self.repair_origin_mode_combo.currentData() != self.cfg.repair_origin_mode
             or self.repair_origin_projects.selected_values() != self.cfg.repair_origin_projects
-            or self.fault_batch_spin.value() != self.cfg.fault_description_batch_size
             or self.priority_tmb_validity.currentData() != self.cfg.priority_tmb_validity
             or self.priority_l9_validity.currentData() != self.cfg.priority_l9_validity
             or self.priority_renfe_validity.currentData() != self.cfg.priority_renfe_validity
@@ -3556,8 +3490,12 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             except (TypeError, ValueError) as exc:
                 QMessageBox.warning(self, "Anomalías al iniciar OT", str(exc))
                 return False
-        self.cfg.username = self.user_edit.text().strip(); self.cfg.password = self.password_edit.text(); self.cfg.auto_update_enabled = self.auto_check.isChecked(); self.cfg.auto_update_interval_min = self.interval_spin.value(); self.cfg.reconciliation_enabled = self.reconcile_check.isChecked(); self.cfg.reconciliation_batch_size = self.batch_spin.value()
+        self.cfg.username = self.user_edit.text().strip(); self.cfg.password = self.password_edit.text(); self.cfg.auto_update_enabled = self.auto_check.isChecked(); self.cfg.auto_update_interval_min = self.interval_spin.value()
+        self.cfg.set_information(self.information_combo.currentData(), self.information_batch_spin.value())
         self.cfg.background_edge_mode = self.background_edge_combo.currentData()
+        previous_hours = self.cfg.inactive_hours
+        self.cfg.inactive_visibility = self.inactive_visibility_combo.currentData()
+        self.cfg.inactive_grace_hours = self.inactive_grace_spin.value()
         if self.cfg.shared_cache_root != cache_root:
             self.shared_cache_status.setText("Pendiente de comprobar" if cache_root else "Desactivada")
         if (self.cfg.shared_cache_root, self.cfg.shared_cache_backup) != (cache_root, cache_backup):
@@ -3573,8 +3511,6 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self.shared_cache_path_edit.setText(cache_root)
         self.shared_cache_backup_edit.setText(cache_backup)
         self._refresh_shared_cache_bar()
-        self.cfg.fault_descriptions_enabled = self.fault_descriptions_check.isChecked()
-        self.cfg.detailed_descriptions_enabled = self.detailed_descriptions_check.isChecked()
         self.cfg.repair_extension_enabled = self.repair_extension_check.isChecked()
         self.cfg.workorder_start_enabled = self.workorder_start_check.isChecked()
         self.cfg.workorder_start_mode = start_mode or "invalid"
@@ -3590,7 +3526,6 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self.cfg.repair_clean_resources_enabled = self.repair_clean_resources_check.isChecked()
         self.cfg.repair_origin_mode = self.repair_origin_mode_combo.currentData()
         self.cfg.repair_origin_projects = self.repair_origin_projects.selected_values()
-        self.cfg.fault_description_batch_size = self.fault_batch_spin.value()
         self.cfg.priority_tmb_validity = self.priority_tmb_validity.currentData()
         self.cfg.priority_l9_validity = self.priority_l9_validity.currentData()
         self.cfg.priority_renfe_validity = self.priority_renfe_validity.currentData()
@@ -3604,17 +3539,17 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         logging.info("Cierre de OT en Edge habilitado: %s", self.cfg.workorder_close_enabled)
         self.schedule_auto_update()
         self._refresh_auto_update_summary()
-        self._refresh_reconciliation_summary()
-        self._refresh_fault_description_summary()
-        self._update_fault_description_controls()
+        self._refresh_information_summary()
+        self._update_information_controls()
         self._refresh_operations()
         self._refresh_priorities()
+        if self.cfg.inactive_hours != previous_hours:
+            self.refresh_choices()
         self.refresh_table()
         logging.info(
-            "Configuración UI guardada: auto_update=%s, intervalo=%d, conciliación=%s, lote=%d, averías=%s, lote_averías=%d, prioridad TMB=%s, L9=%s, RENFE=%s, tema=%s, legibilidad=%s, tipografía=%s, colores_seguimiento=%s.",
+            "Configuración UI guardada: auto_update=%s, intervalo=%d, información=%s, lote=%d, prioridad TMB=%s, L9=%s, RENFE=%s, tema=%s, legibilidad=%s, tipografía=%s, colores_seguimiento=%s.",
             self.cfg.auto_update_enabled, self.cfg.auto_update_interval_min,
-            self.cfg.reconciliation_enabled, self.cfg.reconciliation_batch_size,
-            self.cfg.fault_descriptions_enabled, self.cfg.fault_description_batch_size,
+            self.cfg.information_preset, self.cfg.information_batch_size,
             self.cfg.priority_tmb_validity, self.cfg.priority_l9_validity, self.cfg.priority_renfe_validity,
             self.cfg.theme, self.cfg.legibility_profile, self.cfg.font_family, self.cfg.tracking_colors,
         )
@@ -4013,7 +3948,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         notices = getattr(self, '_priority_notices', None)
         if notices is not None:
             notices.close()
-        self.enrichment_cancel_event.set()
+        for event in self._information_events:
+            event.set()
         self._app_update_cancel.set()
         release_mirror_cancel = getattr(self, "_release_mirror_cancel", None)
         if release_mirror_cancel is not None:
@@ -4037,8 +3973,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         started = time.monotonic()
         labels = (
             (self.update_lock, "Esperando a que termine la actualización de Maximo…"),
-            (self.reconcile_lock, "Esperando a que termine la conciliación de OT…"),
-            (self.fault_description_lock, "Cancelando la lectura de información ampliada…"),
+            (self.information_lock, "Cancelando la lectura de información de OT…"),
         )
         while True:
             pending = [label for lock, label in labels if lock.locked()]
@@ -4079,7 +4014,6 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
                 self._pending_update = None
                 self._closing = False
                 self.ot_sessions = []
-                self.enrichment_cancel_event.clear()
                 self.schedule_auto_update()
                 self._refresh_app_update_block("La actualización está descargada, pero no se pudo iniciar la instalación.")
                 QMessageBox.critical(self, "Actualizaciones", f"No se pudo iniciar la instalación:\n\n{exc}")

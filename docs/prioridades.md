@@ -21,12 +21,11 @@ se omite. La actualización existente continúa con su prioridad y resultado hab
 
 - Alta: operaciones de almacén y preparación de partes solicitadas desde MD.
 - Independiente: abrir una OT por doble clic, menú contextual, enlace o reporte
-  crea su propia sesión interactiva; no espera ni pausa la conciliación, la
-  actualización ni la lectura ampliada. Su hilo sigue controlado por el cierre de MD.
-- Media: actualización manual del listado, conciliación manual y lectura ampliada
-  solicitada por el usuario.
-- Automática: actualización programada y su cadena de conciliación e información
-  ampliada. Se evitan duplicados automáticos de un trabajo ya pendiente.
+  crea su propia sesión interactiva; no espera ni pausa la actualización del
+  listado ni la lectura de información de OT. Su hilo sigue controlado por el cierre de MD.
+- Media: actualización manual del listado, lote prioritario de información y consulta
+  de las OT seleccionadas.
+- Automática: actualización programada y lectura de información de OT en un solo lote. Se evitan duplicados automáticos de un trabajo ya pendiente.
 - Independientes: tareas locales, comprobación de credenciales y trabajos de GitHub
   conservan el pool existente. Instalar una actualización mantiene el cierre ordenado.
 
@@ -35,8 +34,8 @@ incorporan sus funciones de inicio/cierre/cambio de anomalías a este coordinado
 
 ## Cesión segura
 
-Conciliación y enriquecimiento ceden después de completar la OT en curso; al pausar
-cierran exclusivamente su navegador y perfil, y abren una sesión nueva al reanudarse.
+La lectura cede después de completar la OT en curso. Al pausar, MD cierra únicamente el
+navegador y el perfil de esa tarea. Abre otra sesión al reanudarse.
 No se pausa una transacción de SQLite, ni una confirmación de almacén entre el clic
 y su verificación y persistencia local.
 

@@ -1,5 +1,38 @@
 # Historial de cambios
 
+## 1.8.0 — OT ocultables, información de OT unificada y carpetas compartidas sin punto único de fallo
+
+### Resumen
+
+- **OT que ya no están en Maximo.** En Configuración → Datos y sincronización puedes mostrarlas, ocultarlas de inmediato o darles un margen de gracia (24 h por defecto). La información de esas OT se conserva siempre: ya no existe «Eliminar inactivas» ni «Eliminar registro local».
+- **Estado desconocido.** MD resuelve las OT de las que solo conocía el historial compartido: las CLOSE/CAN pasan a «No activo» y una lectura directa decide si una OT sigue activa aunque no venga en el listado, guardando la fecha del cambio de estado de Maximo.
+- **Información de OT.** Un único bloque con un solo ajuste (Desactivada, Estado o Completa) y un único lote. Las configuraciones anteriores pasan a **Completa** y las instalaciones nuevas empiezan en esa modalidad para que todos los equipos aporten datos a la carpeta compartida. Cada OT se consulta una sola vez y se completan primero las más recientes del listado.
+- **Actualizar datos desde Maximo.** Lee estado, fecha del cambio, avería y detalle de la OT, y comparte el resultado con los demás equipos.
+- **Última vez visto.** Las OT activas que no salen en tu listado muestran en cursiva la fecha de su última comprobación, y las cerradas leídas directamente conservan la fecha de su cierre.
+- **Carpetas compartidas.** La carpeta principal manda mientras esté disponible; si cae se usa el respaldo, y si no hay ninguna MD consulta Maximo directamente y publica cuando vuelva alguna. Se sincronizan en ambos sentidos.
+
+### Ocultar OT que ya no están en Maximo
+
+- Las OT que dejan de aparecer en el listado se marcan al detectar su ausencia. La gracia cuenta desde ese momento.
+- Las OT conocidas solo por el historial compartido y cerradas o canceladas se tratan como no activas.
+- Al conciliar una OT se actualiza su ficha compartida con el estado más reciente, de modo que otro equipo la recupera ya cerrada.
+
+### Información de OT y actualización manual
+
+- La configuración antigua se migra al nuevo ajuste. La conciliación de estado y la información ampliada pasan a un solo proceso, sin cambiar los intervalos de consulta (24 h).
+- «Actualizar datos desde Maximo» usa la misma tubería que la tarea en segundo plano: reserva la OT, verifica su identidad, publica en la carpeta compartida (o lo deja en cola si no hay ninguna) y muestra un resultado por OT.
+- La fecha del cambio de estado se obtiene del campo de estado de la OT en Maximo y se usa como inicio de la gracia cuando una OT se cierra.
+
+### Carpetas compartidas
+
+- Con la principal caída se trabaja con el respaldo; con el respaldo caído, con la principal. El bloqueo de coordinación ya no depende solo del respaldo.
+- Sin ninguna carpeta, las lecturas van directamente a Maximo, se guardan en local y se publican cuando vuelve una carpeta, sin pisar datos más recientes de otros equipos.
+- Cuando regresa una carpeta se replica en ambos sentidos. El aviso es de una sola línea.
+
+### Interno
+
+- Las pruebas de la interfaz son mucho más rápidas: el conjunto completo se ejecuta en poco más de un minuto.
+
 ## 1.7.1 — Compatibilidad con la caché del MVP
 
 ### Resumen

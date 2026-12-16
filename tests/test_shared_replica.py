@@ -16,6 +16,8 @@ from tests.test_support import temporary_directory
 
 class ReplicaTests(unittest.TestCase):
     def test_clients_agree_on_backup_and_failback_keeps_updates_in_both_directions(self):
+        # The simulated outage must be seen at once, not after the availability probe expires.
+        self.enterContext(patch("shared_replica.AVAILABILITY_SECONDS", 0))
         with temporary_directory() as folder:
             root = Path(folder)
             primary, backup = root / "primary", root / "backup"

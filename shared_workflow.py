@@ -62,7 +62,7 @@ def list_turn(cache, checkpoint, waiting):
             yield folder, payload
             return
         route = getattr(cache, 'route', None)
-        lock = exclusive((route.control if route else folder) / 'descarga.lock')
+        lock = route.locked('descarga.lock') if route else exclusive(folder / 'descarga.lock')
         try:
             lock.__enter__()
         except CacheBusy:
@@ -93,7 +93,7 @@ def publish_list(folder, df, observed_at, *, cache=None):
     return payload
 
 
-def queue_state(conn, ot, status, checked_at):
+def queue_state(conn, ot, status, checked_at, *, changed_at=None):
     root = shared_root()
     if not root or not status or not ot.isascii() or not ot.isdigit():
         return
@@ -103,6 +103,8 @@ def queue_state(conn, ot, status, checked_at):
         observed = datetime.fromisoformat(checked_at).astimezone(timezone.utc).isoformat()
         event = dict(schema=1, scope=SCOPE, ot=ot, serial=serial(row[0]),
                      status=status, observed_at=observed)
+        if changed_at:
+            event['changed_at'] = changed_at
         conn.execute('INSERT OR REPLACE INTO shared_state_outbox VALUES (?,?,?)',
                      (root.casefold(), ot, json.dumps(event, ensure_ascii=False)))
 
@@ -111,7 +113,7 @@ def sync_states(cache=None):
     if not enabled():
         return 0
     import db
-    from shared_history import serial
+    from shared_history import flush_information, serial
     from shared_updater import open_cache
     cache = cache or open_cache()
     from shared_replica import routed_write
@@ -163,10 +165,13 @@ def sync_states(cache=None):
                                WHERE OT=? AND COALESCE(Ultima_comprobacion_estado,'') < ?
                                AND COALESCE(Ultima_vez_visto,'') <= ?""",
                             (event['status'], checked_at, ot, checked_at, checked_at))
+                        if cursor.rowcount:
+                            db.save_status_change_time(conn, ot, event.get('changed_at'))
                         changed += cursor.rowcount
                 _seen_events[path] = signature
             except (OSError, ValueError, TypeError, KeyError):
                 logging.warning('Cambio de estado compartido inválido: %s', path.name)
+    flush_information(cache)
     if changed:
         logging.info('Estados confirmados recibidos desde la compartida: %d', changed)
     return changed
