@@ -1,10 +1,13 @@
 """Transiciones de la instalación Qt sin tocar la carpeta real del usuario."""
 import tests  # Isolate application data before importing product modules.
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
+import local_guard
 import managed_install_qt as installer
 from tests.test_support import temporary_directory
 
@@ -30,6 +33,23 @@ class QtManagedInstallTests(TestCase):
             stack.enter_context(patch.object(installer, "create_desktop_shortcut"))
             stack.enter_context(patch.object(installer.sys, "argv", [str(executable), "maximodesk://ot/4228010"]))
             yield stack.enter_context(patch.object(installer.subprocess, "Popen"))
+
+    def test_redirect_waits_for_maintenance(self):
+        with temporary_directory() as directory:
+            root = Path(directory)
+            executable, managed = self.paths(root)
+            managed.mkdir()
+            (managed / executable.name).write_bytes(b"installed")
+            waiting = Event()
+            with self.patched_install(root, executable, managed) as launch, \
+                    patch.object(installer, "executable_file_version", return_value=(1, 8, 0, 0)), \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                with local_guard.installation_guard():
+                    future = pool.submit(installer.redirect_to_managed_install, lambda _: waiting.set())
+                    self.assertTrue(waiting.wait(2))
+                    launch.assert_not_called()
+                self.assertTrue(future.result(timeout=3))
+                launch.assert_called_once()
 
     def test_first_install_copies_complete_package_and_preserves_data(self):
         with temporary_directory() as directory:

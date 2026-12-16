@@ -24,6 +24,9 @@ class ColumnWidthTests(TestCase):
 
     def test_columns_menu_persists_visibility_across_refreshes_and_reopening(self):
         with self.f.qt_window() as (w, qt):
+            # Con la información de OT desactivada la columna Avería no se puede mostrar.
+            # El valor predeterminado es «Completa» (MD-INFO-08), así que se fija aquí.
+            w.cfg.set_information('off', w.cfg.information_batch_size)
             view_columns = next(action.menu() for action in w.view_menu_button.menu().actions()
                                 if action.text() == 'Columnas')
             view_columns.aboutToShow.emit()

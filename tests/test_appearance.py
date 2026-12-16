@@ -144,6 +144,109 @@ class AppearanceUiTests(TestCase):
         self.assertEqual(qt.ACTIVE_THEME, theme)
         self.assertEqual(window.table.verticalHeader().defaultSectionSize(), qt.ACTIVE_LEGIBILITY.row_height)
 
+    def test_filter_restoration_and_live_controls(self):
+        with self.fixture.qt_window() as (window, qt):
+            app = qt.QApplication.instance()
+            qt.apply_application_theme(app, 'light')
+            calendar = qt.QCalendarWidget(window)
+            bar = qt.QProgressBar(window)
+            selector = window._workorder_selector
+            filters = [app._md_titlebar_styler, app._md_theme_polisher, *qt.WorkorderSelection.live_filters()]
+            for fail in (True, False):
+                with self.subTest(fail=fail), \
+                        patch.object(app, 'removeEventFilter', wraps=app.removeEventFilter) as remove, \
+                        patch.object(app, 'installEventFilter', wraps=app.installEventFilter) as install, \
+                        patch.object(app, 'setStyleSheet') as sheet, \
+                        patch.object(selector, '_position_header_checkbox') as position, \
+                        patch.object(app._md_titlebar_styler, 'refresh') as refresh:
+                    def check_suspended(css):
+                        self.assertEqual([c.args[0] for c in remove.call_args_list], filters)
+                        install.assert_not_called()
+                        position.reset_mock()
+                        if fail:
+                            raise RuntimeError("synthetic")
+                    sheet.side_effect = check_suspended
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, 'synthetic'):
+                            qt.apply_application_theme(app, 'dark')
+                    else:
+                        qt.apply_application_theme(app, 'dark')
+                        position.assert_called()
+                        refresh.assert_called_once()
+                        self.assertEqual(calendar.headerTextFormat().foreground().color().name(),
+                                         qt.ACTIVE_COLORS['header_text'])
+                        self.assertEqual(bar.palette().color(qt.QPalette.Highlight).name(),
+                                         qt.ACTIVE_COLORS['progress_fill'])
+                    self.assertEqual([c.args[0] for c in install.call_args_list], filters)
+
+    def test_real_filter_dispatch_after_normal_failed_and_nested_apply(self):
+        with self.fixture.qt_window() as (window, qt):
+            app = qt.QApplication.instance()
+            qt.apply_application_theme(app, 'light')
+            target = qt.QWidget(window)
+            bar = qt.QProgressBar(window)
+            target.ensurePolished()
+            bar.ensurePolished()
+
+            def check_dispatch():
+                # Exercise the actual Qt filter chain. Observe the callbacks
+                # reached by one matching event, without replacing eventFilter.
+                with patch.object(app._md_titlebar_styler, 'apply') as caption, \
+                        patch.object(window._workorder_selector, '_position_header_checkbox') as position:
+                    app.sendEvent(target, qt.QEvent(qt.QEvent.Show))
+                    caption.assert_called_once_with(target)
+                    position.assert_called_once_with()
+                with patch.object(qt, '_style_progress_bar') as style:
+                    app.sendEvent(bar, qt.QEvent(qt.QEvent.Polish))
+                    style.assert_called_once_with(bar)
+
+            qt.apply_application_theme(app, 'dark')
+            check_dispatch()
+            with patch.object(app, 'setStyleSheet', side_effect=RuntimeError('synthetic')):
+                with self.assertRaisesRegex(RuntimeError, 'synthetic'):
+                    qt.apply_application_theme(app, 'light')
+            check_dispatch()
+            original = app.setStyleSheet
+
+            def nested(css):
+                with patch.object(app, 'setStyleSheet', original):
+                    qt.apply_application_theme(app, 'dark')
+                original(css)
+
+            with patch.object(app, 'setStyleSheet', side_effect=nested):
+                qt.apply_application_theme(app, 'dark')
+            check_dispatch()
+
+    def test_exec_once_preserves_results_until_deferred_delete(self):
+        with self.fixture.qt_window() as (window, qt):
+            dialog = qt.QDialog(window)
+            field = qt.QLineEdit(dialog)
+            field.setText('resultado')
+            timer = qt.QTimer(dialog)
+            timer.setSingleShot(True)
+            timer.timeout.connect(dialog.accept)
+            timer.start(0)
+            self.assertEqual(qt._exec_once(dialog), qt.QDialog.Accepted)
+            self.assertEqual(field.text(), 'resultado')
+            qt.QApplication.sendPostedEvents(None, qt.QEvent.DeferredDelete)
+            self.assertFalse(qt.isValid(dialog))
+            self.assertFalse(qt.isValid(field))
+
+    def test_closed_advanced_filters_do_not_accumulate_widgets(self):
+        with self.fixture.qt_window() as (window, qt):
+            app = qt.QApplication.instance()
+            closer = qt.QTimer(window)
+            closer.setSingleShot(True)
+            closer.timeout.connect(lambda: window.findChild(qt.AdvancedFiltersDialog).reject())
+            counts = []
+            for _ in range(5):
+                closer.start(0)
+                window.open_advanced_filters()
+                app.sendPostedEvents(None, qt.QEvent.DeferredDelete)
+                self.assertFalse(window.findChildren(qt.AdvancedFiltersDialog))
+                counts.append(len(app.allWidgets()))
+            self.assertEqual(len(set(counts)), 1, counts)
+
     def test_switching_profiles_with_the_real_stylesheet_keeps_cells_and_selection(self):
         with self.fixture.qt_window() as (window, qt):
             try:

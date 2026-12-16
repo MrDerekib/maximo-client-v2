@@ -33,6 +33,7 @@ class PriorityNotices(QObject):
             dialog = self.dialogs.pop(ident,None)
             if dialog is not None:
                 dialog.close()
+                dialog.deleteLater()
         if kind in ('paused','resumed') or event['priority'] <= MANUAL:
             self.status_message(event['message'])
 
@@ -40,4 +41,5 @@ class PriorityNotices(QObject):
         self.closed = True
         for dialog in self.dialogs.values():
             dialog.close()
+            dialog.deleteLater()
         self.dialogs.clear()

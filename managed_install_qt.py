@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from app_paths import APP_ROOT, DEVELOPMENT_MODE, MANAGED_APP_DIR, ensure_user_directories
 from update_installer import distributed_executable
+from local_guard import installation_guard
 
 
 class ManagedInstallError(RuntimeError):
@@ -156,6 +157,14 @@ def redirect_to_managed_install(progress=None) -> bool:
 
     progress = progress or (lambda message: None)
     ensure_user_directories()
+    try:
+        with installation_guard(wait=True, progress=progress):
+            return _install_and_launch(current, managed, progress)
+    except OSError as exc:
+        raise ManagedInstallError(str(exc)) from exc
+
+
+def _install_and_launch(current, managed, progress):
     stage = None
     try:
         if managed.is_file():

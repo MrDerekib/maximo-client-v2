@@ -10,6 +10,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from local_guard import installation_guard, mark_owner
 
 LATEST_URL = "https://api.github.com/repos/MrDerekib/maximo-client-v2/releases/latest"
 
@@ -79,9 +80,11 @@ def download_release_asset(release: LatestRelease, destination: Path, timeout_se
     if not release.asset_url and release.smb_path is None:
         raise RuntimeError("La release no incluye un paquete ZIP para Windows.")
     destination = Path(destination)
-    if destination.exists():
-        shutil.rmtree(destination)
-    destination.mkdir(parents=True)
+    with installation_guard(wait=True):
+        if destination.exists():
+            shutil.rmtree(destination)
+        destination.mkdir(parents=True)
+        mark_owner(destination)
     archive = destination / "update.zip"
     fetch_release_archive(release, archive, timeout_sec=timeout_sec, progress=progress,
                           status=status, cancel_event=cancel_event)
@@ -100,6 +103,7 @@ def download_release_asset(release: LatestRelease, destination: Path, timeout_se
     executables = list(extracted.rglob("MaximoDesktop.exe"))
     if len(executables) != 1:
         raise RuntimeError("El paquete no contiene una instalación válida de Maximo Desktop.")
+    (destination / ".md-version").write_text(release.tag, encoding="utf-8")
     return executables[0].parent
 
 

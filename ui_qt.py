@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from shiboken6 import isValid
 from PySide6.QtCore import QDate, QEvent, QObject, QPointF, QRunnable, QSize, Qt, QThread, QThreadPool, QTimer, Signal, QSignalBlocker
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPalette, QPen, QPixmap, QTextCharFormat
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -64,6 +65,7 @@ from update_checker import UpdateDownloadCancelled, download_release_asset, fetc
 from update_installer import distributed_executable, start_update
 from shared_release import PUBLISHER_KEY, publish_release, read_shared_release
 from managed_install_qt import ManagedInstallError, redirect_to_managed_install
+from maintenance import start_sweep
 from priority_importer import read_priority_files
 from deep_links import parse_ot_uri, parse_ot_action, register_protocol_handler
 from excel_export import write_workorders_xlsx
@@ -301,6 +303,8 @@ def _theme_css(css: str, colors=None) -> str:
 
 def apply_application_theme(app, preference: str, profile="normal", font_preference="theme", custom_options=None) -> str:
     global ACTIVE_THEME, ACTIVE_COLORS, ACTIVE_PROFILE, ACTIVE_FONT_PREFERENCE, ACTIVE_FONT_FAMILY, ACTIVE_CUSTOM_LEGIBILITY, ACTIVE_LEGIBILITY
+    # Invalidate cached previews before any mutation, even if a later step fails.
+    app._md_theme_revision = object()
     ACTIVE_THEME = _resolve_theme(preference)
     ACTIVE_PROFILE = profile if profile in PROFILES else "normal"
     ACTIVE_CUSTOM_LEGIBILITY = normalize_custom_legibility(custom_options)
@@ -321,11 +325,25 @@ def apply_application_theme(app, preference: str, profile="normal", font_prefere
         palette.setColor(role, QColor(ACTIVE_COLORS[key]))
     palette.setColor(QPalette.Disabled, QPalette.Text, QColor(ACTIVE_COLORS["inactive"]))
     app.setPalette(palette)
-    app.setStyleSheet(f'QWidget {{ font-family: "{ACTIVE_FONT_FAMILY}"; }}\n'
-                     + application_legibility_css(ACTIVE_LEGIBILITY)
-                     + _theme_css(STYLESHEET, ACTIVE_COLORS)
-                     + legibility_css(component_css(ACTIVE_COLORS, PROGRAM_DIR / "ui_assets"), ACTIVE_LEGIBILITY)
-                     + appearance_overrides(ACTIVE_COLORS))
+    sheet = (f'QWidget {{ font-family: "{ACTIVE_FONT_FAMILY}"; }}\n'
+             + application_legibility_css(ACTIVE_LEGIBILITY)
+             + _theme_css(STYLESHEET, ACTIVE_COLORS)
+             + legibility_css(component_css(ACTIVE_COLORS, PROGRAM_DIR / "ui_assets"), ACTIVE_LEGIBILITY)
+             + appearance_overrides(ACTIVE_COLORS))
+    # Only suspend MD's global Python callbacks during synchronous QSS polish.
+    selectors = WorkorderSelection.live_filters()
+    filters = [getattr(app, name, None) for name in ('_md_titlebar_styler', '_md_theme_polisher')]
+    filters = [f for f in filters if f is not None] + selectors
+    try:
+        for event_filter in filters:
+            app.removeEventFilter(event_filter)
+        app.setStyleSheet(sheet)
+    finally:
+        # Qt moves reinstalled filters ahead of other filters. The titlebar
+        # styler and polisher never consume events (both return False).
+        for event_filter in filters:
+            if isValid(event_filter):
+                app.installEventFilter(event_filter)
     if not getattr(app,'_md_titlebar_styler',None):
         app._md_titlebar_styler=NativeTitleBarStyler(app,lambda:ACTIVE_COLORS)
         app.installEventFilter(app._md_titlebar_styler)
@@ -333,6 +351,10 @@ def apply_application_theme(app, preference: str, profile="normal", font_prefere
     if not getattr(app,'_md_theme_polisher',None):
         app._md_theme_polisher = ThemeControlPolisher(app)
         app.installEventFilter(app._md_theme_polisher)
+    # Replay Polish and StyleChange once per live control.
+    for selector in selectors:
+        if isValid(selector):
+            selector._position_header_checkbox()
     for calendar in app.allWidgets():
         if isinstance(calendar, QCalendarWidget):
             _style_calendar(calendar)
@@ -364,6 +386,14 @@ def _style_calendar(calendar):
         fmt.setForeground(QColor(ACTIVE_COLORS[role]));calendar.setWeekdayTextFormat(day,fmt)
     header=QTextCharFormat();header.setForeground(QColor(ACTIVE_COLORS['header_text']))
     calendar.setHeaderTextFormat(header)
+
+
+def _exec_once(dialog):
+    """Keep modal results readable until the caller returns to the event loop."""
+    try:
+        return dialog.exec()
+    finally:
+        dialog.deleteLater()
 
 
 def show_activity_dialog(message: str, parent=None, theme_preference=None, profile_preference=None):
@@ -766,7 +796,7 @@ class CalendarLineEdit(QWidget):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        if dialog.exec() == QDialog.Accepted:
+        if _exec_once(dialog) == QDialog.Accepted:
             self.edit.setText(calendar.selectedDate().toString("yyyy-MM-dd"))
 
 
@@ -1225,7 +1255,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             save = dialog.addButton("Guardar cambios", QMessageBox.AcceptRole)
             discard = dialog.addButton("Descartar", QMessageBox.DestructiveRole)
             cancel = dialog.addButton("Cancelar", QMessageBox.RejectRole)
-            dialog.exec()
+            _exec_once(dialog)
             if dialog.clickedButton() is save:
                 if self.save_settings(show_feedback=False) is False:
                     return False
@@ -1699,10 +1729,14 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self.theme_combo.currentIndexChanged.connect(self.preview_theme)
         self.legibility_combo.currentIndexChanged.connect(self.preview_theme)
         self.font_combo.currentIndexChanged.connect(self.preview_theme)
-        self.custom_text_size.valueChanged.connect(self.preview_theme)
-        self.custom_text_weight.currentIndexChanged.connect(self.preview_theme)
-        self.custom_text_contrast.toggled.connect(self.preview_theme)
-        self.custom_borders.toggled.connect(self.preview_theme)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(200)
+        self._preview_timer.timeout.connect(self.preview_theme)
+        self.custom_text_size.valueChanged.connect(self._schedule_theme_preview)
+        self.custom_text_weight.currentIndexChanged.connect(self._schedule_theme_preview)
+        self.custom_text_contrast.toggled.connect(self._schedule_theme_preview)
+        self.custom_borders.toggled.connect(self._schedule_theme_preview)
         self.tracking_colors_check.toggled.connect(self._refresh_table_colors)
         appearance_form.addRow("", theme_hint)
 
@@ -2003,24 +2037,53 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         index = combo.findData(value)
         combo.setCurrentIndex(max(0, index))
 
+    def _schedule_theme_preview(self):
+        if not getattr(self, "_closing", False):
+            self._preview_timer.start()
+
+    def _preview_signature(self):
+        preference = self.theme_combo.currentData()
+        theme = _resolve_theme(preference)
+        return (preference, self.legibility_combo.currentData(), self.font_combo.currentData(),
+                self._custom_legibility_options(), theme, dict(THEME_PALETTES[theme]))
+
     def preview_theme(self):
         """Muestra el tema elegido antes de confirmar el resto de ajustes."""
-        preference = self.theme_combo.currentData()
-        self.custom_legibility_controls.setVisible(self.legibility_combo.currentData() == "custom")
-        activity = show_activity_dialog(
-            "Aplicando la apariencia…",
-            self,
-            theme_preference=preference,
-            profile_preference=self.legibility_combo.currentData(),
-        )
+        self._preview_timer.stop()
+        if getattr(self, "_closing", False) or getattr(self, "_opening_preview", False):
+            return
+        app = QApplication.instance()
+        signature = self._preview_signature()
+        self.custom_legibility_controls.setVisible(signature[1] == "custom")
+        if getattr(self, "_last_preview", None) == (
+                signature, getattr(app, "_md_theme_revision", None), app.palette()):
+            return
+        # Showing the activity dialog processes Qt events. Coalesce any nested
+        # changes there and read all controls again before applying the theme.
+        self._opening_preview = True
         try:
-            self._effective_theme = apply_application_theme(QApplication.instance(), preference, self.legibility_combo.currentData(), self.font_combo.currentData(), self._custom_legibility_options())
+            activity = show_activity_dialog(
+                "Aplicando la apariencia…", self,
+                theme_preference=signature[0], profile_preference=signature[1],
+            )
+        finally:
+            self._opening_preview = False
+        try:
+            if getattr(self, "_closing", False):
+                return
+            self._preview_timer.stop()
+            signature = self._preview_signature()
+            preference, profile, font, options = signature[:4]
+            self.custom_legibility_controls.setVisible(profile == "custom")
+            self._effective_theme = apply_application_theme(app, preference, profile, font, options)
             self._refresh_font_hint()
             self._refresh_navigation_icon()
             self.client_combo.refresh_theme()
             self._refresh_table_colors()
+            self._last_preview = (signature, getattr(app, "_md_theme_revision", None), app.palette())
         finally:
             activity.close()
+            activity.deleteLater()
 
     def _custom_legibility_options(self):
         return {"text_size":self.custom_text_size.value(), "weight":self.custom_text_weight.currentData(),
@@ -2078,7 +2141,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             QMessageBox.warning(self, "Importar prioridades", str(exc))
             return
         dialog = PriorityImportDialog(reports, self.cfg, self)
-        if dialog.exec() != QDialog.Accepted:
+        if _exec_once(dialog) != QDialog.Accepted:
             return
         try:
             plans = dialog.import_plans()
@@ -2245,7 +2308,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
 
     def open_advanced_filters(self):
         dialog = AdvancedFiltersDialog(self.filter_choices_cache, self.effective_advanced_filters(), self)
-        if dialog.exec() == QDialog.Accepted:
+        if _exec_once(dialog) == QDialog.Accepted:
             self.advanced_state = dialog.filters()
             self.refresh_table()
 
@@ -2766,7 +2829,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
     def report_shared_problem(self):
         from shared_diagnostics_ui import ReportProblemDialog
         if self.cfg.shared_cache_root:
-            ReportProblemDialog(self).exec()
+            _exec_once(ReportProblemDialog(self))
 
     def _sync_shared_cache(self):
         from shared_cache import CacheBusy, CacheUnavailable
@@ -2943,7 +3006,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         enable = prompt.addButton("Activar respaldo y reintentar", QMessageBox.AcceptRole)
         keep = prompt.addButton("Mantener solo headless", QMessageBox.RejectRole)
         prompt.setDefaultButton(keep)
-        prompt.exec()
+        _exec_once(prompt)
         if prompt.clickedButton() is not enable:
             return
 
@@ -3159,7 +3222,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             text+=(f"\nOT SAT interno: {order['generated_ot']}\nLaboratorio: {order['laboratory']}"
                    f"\nConfirmado: {order['confirmed_at']}\n")
         dialog=ResultDetailsDialog(f'OT {ot} · SAT interno',text,sat_ot=orders[0]['generated_ot'],parent=self)
-        dialog.exec()
+        _exec_once(dialog)
 
     def show_detailed_description(self, ot):
         text, safe_html = get_detailed_description(ot)
@@ -3177,7 +3240,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         buttons = QDialogButtonBox(QDialogButtonBox.Close)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        dialog.exec()
+        _exec_once(dialog)
 
     def open_ot_for_row(self, row):
         ot = self.selected_ot(row)
@@ -3385,6 +3448,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         self._set_combo_value(self.repair_origin_mode_combo, self.cfg.repair_origin_mode)
         self._set_repair_origin_projects(self.cfg.repair_origin_projects)
         self.repair_mode_combo.setEnabled(self.cfg.repair_extension_enabled)
+        self._preview_timer.stop()
         theme_signals_blocked = self.theme_combo.blockSignals(True)
         self._set_combo_value(self.theme_combo, self.cfg.theme)
         self.theme_combo.blockSignals(theme_signals_blocked)
@@ -3490,6 +3554,8 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             except (TypeError, ValueError) as exc:
                 QMessageBox.warning(self, "Anomalías al iniciar OT", str(exc))
                 return False
+        if self._preview_timer.isActive():
+            self.preview_theme()
         self.cfg.username = self.user_edit.text().strip(); self.cfg.password = self.password_edit.text(); self.cfg.auto_update_enabled = self.auto_check.isChecked(); self.cfg.auto_update_interval_min = self.interval_spin.value()
         self.cfg.set_information(self.information_combo.currentData(), self.information_batch_spin.value())
         self.cfg.background_edge_mode = self.background_edge_combo.currentData()
@@ -3604,7 +3670,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
         if notes.markdown:
             logging.info('Mostrando novedades de %s (fuente: %s).', notes.version, notes.source)
             dialog = ReleaseNotesDialog(notes, self, ACTIVE_COLORS)
-            dialog.exec()
+            _exec_once(dialog)
         else:
             logging.warning('No hay notas locales de %s; se omite el aviso vacío.', version.APP_VERSION)
         try:
@@ -3920,7 +3986,7 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             discard = prompt.addButton("Salir sin guardar", QMessageBox.DestructiveRole)
             keep_open = prompt.addButton("Seguir trabajando", QMessageBox.RejectRole)
             prompt.setDefaultButton(keep_open)
-            prompt.exec()
+            _exec_once(prompt)
             if prompt.clickedButton() is save:
                 if self.save_settings(show_feedback=False) is False:
                     return
@@ -3938,10 +4004,11 @@ class MaximoDesktopWindow(WarehouseWindowMixin, QMainWindow):
             keep_open = prompt.addButton("Seguir trabajando", QMessageBox.RejectRole)
             close_sessions = prompt.addButton("Cerrar sesiones y salir", QMessageBox.AcceptRole)
             prompt.setDefaultButton(keep_open)
-            prompt.exec()
+            _exec_once(prompt)
             if prompt.clickedButton() is not close_sessions:
                 return
         self._closing = True
+        self._preview_timer.stop()
         scheduler = getattr(self, '_priority_coordinator', None)
         if scheduler is not None:
             scheduler.shutdown()
@@ -4068,9 +4135,13 @@ def main():
     except OSError:
         logging.warning("No se pudo registrar el protocolo local de OT.", exc_info=True)
     window.show()
+    stop_sweep = start_sweep()
     logging.info("Ventana Qt abierta. Ejecutable: %s", distributed_executable() or sys.argv[0])
     activity_dialog.close()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        stop_sweep()
 
 
 if __name__ == "__main__":

@@ -32,6 +32,25 @@ LOCAL_TRACKING = {'technician_discard':'CLOSE','technician_close':'ISSUE','recei
                   'receive_sat_internal': 'SAT INT', 'receive_sat_external': 'SAT EXT', 'technician_sat_external': 'SAT EXT'}
 
 
+def _track_review(dialog, dialogs, *, retry_of=None):
+    """One form per request. A retry still sends updates to its original batch."""
+    dialogs.append(dialog)
+
+    def release():
+        if dialog not in dialogs:
+            return
+        if getattr(dialog, '_retry_dialogs', None):
+            dialog._waiting_for_retries = True
+            return
+        dialogs.remove(dialog)
+        dialog.deleteLater()
+        if retry_of is not None and getattr(retry_of, '_waiting_for_retries', False):
+            retry_of._release_review()
+
+    dialog._release_review = release
+    dialog.finished.connect(release)
+
+
 class WarehouseThread(QThread):
     progress = Signal(int, object)
     completed = Signal(object)
@@ -408,7 +427,7 @@ class WarehouseBatchDialog(QDialog):
                             detail='Reintento revisado y envío verificado en Maximo.'))
                 self._completed(tuple(self.results))
             dialog.record_updated.connect(updated)
-            self._retry_dialogs.append(dialog)
+            _track_review(dialog, self._retry_dialogs, retry_of=self)
             dialog.show()
         except Exception as exc:
             QMessageBox.warning(self,'Revisar y reintentar',str(exc))
@@ -549,6 +568,7 @@ class WarehouseBatchDialog(QDialog):
         dismiss=prompt.addButton('Cerrar aviso',QMessageBox.RejectRole)
         prompt.setDefaultButton(dismiss)
         prompt.exec()
+        prompt.deleteLater()
         if prompt.clickedButton() is retry:
             self.start_recovery(confirmed=True)
 
@@ -643,6 +663,7 @@ class WarehouseBatchDialog(QDialog):
         dialog = ResultDetailsDialog(
             f'Resultado · OT {result.item.ot}', self._result_text(row),
             sat_ot=sat_ot, parent=self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
         self._result_dialogs.append(dialog)
         dialog.finished.connect(lambda _code, child=dialog: self._result_dialogs.remove(child)
                                 if child in self._result_dialogs else None)
@@ -745,7 +766,8 @@ class WarehouseWindowMixin:
             ask_sat_details=getattr(self.cfg, 'warehouse_ask_sat_details', False))
         if hasattr(self, 'warehouse_row_updated'):
             dialog.record_updated.connect(self.warehouse_row_updated)
-        self._warehouse_dialogs = [*dialogs, dialog]
+        self._warehouse_dialogs = dialogs
+        _track_review(dialog, dialogs)
         dialog.show()
 
     def warehouse_is_running(self):
@@ -846,12 +868,14 @@ class WarehouseWindowMixin:
             dialog.print_requested.connect(lambda number: self.open_repair_report(
                 number, 'print', verified_repair=dialog._verified))
             dialog.repair_verified.connect(self.workorder_closed.emit)
-            self._warehouse_dialogs = [*dialogs, dialog]
+            self._warehouse_dialogs = dialogs
+            _track_review(dialog, dialogs)
             dialog.open_saved_recovery(record)
             return
         dialog = WarehouseBatchDialog([item], action, self.open_ot_number, self, recovery_only=True)
         dialog.record_updated.connect(self.warehouse_row_updated)
-        self._warehouse_dialogs = [*dialogs, dialog]
+        self._warehouse_dialogs = dialogs
+        _track_review(dialog, dialogs)
         dialog.show()
         dialog.start_recovery()
 
@@ -911,6 +935,7 @@ class WarehouseWindowMixin:
         mute = prompt.addButton('No volver a avisar de estas', QMessageBox.ActionRole)
         prompt.setDefaultButton(later)
         prompt.exec()
+        prompt.deleteLater()
         if prompt.clickedButton() is review:
             self.open_warehouse_recovery()
         elif prompt.clickedButton() is mute:
@@ -947,7 +972,9 @@ class WarehouseWindowMixin:
         dialog.print_requested.connect(lambda ot:self.open_repair_report(
             ot,'print',verified_repair=dialog._verified))
         dialog.repair_verified.connect(self.workorder_closed.emit)
-        self._warehouse_dialogs=[*dialogs,dialog];dialog.show()
+        self._warehouse_dialogs = dialogs
+        _track_review(dialog, dialogs)
+        dialog.show()
 
     def open_technician_sat_batch(self, items):
         if not getattr(self.cfg, 'technician_sat_enabled', False) or getattr(self, '_closing', False):
@@ -961,5 +988,6 @@ class WarehouseWindowMixin:
             selection=self.cfg.workorder_start_selection)
         if hasattr(self, 'warehouse_row_updated'):
             dialog.record_updated.connect(self.warehouse_row_updated)
-        self._warehouse_dialogs = [*dialogs, dialog]
+        self._warehouse_dialogs = dialogs
+        _track_review(dialog, dialogs)
         dialog.show()

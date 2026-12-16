@@ -1,10 +1,14 @@
 """The UI keeps opening and starting as separate, opt-in actions."""
 import tests  # Isolate application data before importing product modules.
+import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import db
 from config import AppConfig
+from tests.test_support import temporary_directory
 from tests.test_ui_app_updates import QApplication, MaximoDesktopWindow
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QMainWindow, QTableWidgetItem
@@ -111,7 +115,10 @@ class WorkorderStartUiTests(TestCase):
         ui.selected_ot = Mock(return_value='4314531')
         ui.add_role_action_menus = Mock()
         menu = Mock()
-        with patch('ui_qt.QMenu',return_value=menu), patch('ui_qt.get_internal_sat_orders',return_value=[]):
+        with temporary_directory() as folder, \
+                patch.object(db, 'get_connection', side_effect=lambda: sqlite3.connect(Path(folder) / 'menu.db')), \
+                patch('ui_qt.QMenu', return_value=menu), patch('ui_qt.get_internal_sat_orders', return_value=[]):
+            db.init_db()
             MaximoDesktopWindow.show_context_menu(ui, Mock())
         labels = [call.args[0] for call in menu.addAction.call_args_list]
         ui.add_role_action_menus.assert_called_once_with(menu)

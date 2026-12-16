@@ -23,6 +23,7 @@ from pathlib import Path
 from uuid import uuid4
 from config import DEFAULT_REPAIR_ORIGIN_PROJECTS, load_config, get_credentials
 from app_paths import EDGE_PROFILE_DIR, PROGRAM_DIR, create_unique_directory
+from local_guard import mark_owner
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -45,7 +46,13 @@ class ExportDownloadTimeout(TimeoutException):
 def create_edge_profile(prefix: str) -> str:
     """Crea un perfil de Edge en la caché controlada por la aplicación."""
     EDGE_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    return str(create_unique_directory(EDGE_PROFILE_DIR, prefix))
+    folder = create_unique_directory(EDGE_PROFILE_DIR, prefix)
+    try:
+        mark_owner(folder)
+    except OSError:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return str(folder)
 
 
 def cleanup_edge_profile(profile_dir: str | Path) -> bool:

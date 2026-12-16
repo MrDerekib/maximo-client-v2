@@ -1,5 +1,10 @@
 # Historial de cambios
 
+## Próxima versión
+
+- Los perfiles temporales de Edge identifican a su proceso dueño y el registro `update-installer.log` rota al alcanzar 1 MiB.
+- Al abrir la aplicación se limpian en segundo plano los temporales locales abandonados y las actualizaciones obsoletas, conservando la copia de recuperación más reciente.
+
 ## 1.8.0 — OT ocultables, información de OT unificada y carpetas compartidas sin punto único de fallo
 
 ### Resumen

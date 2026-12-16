@@ -6,7 +6,8 @@ import time
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QItemSelectionModel, Qt
+from shiboken6 import isValid
+from PySide6.QtCore import QEvent, QItemSelectionModel, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QMainWindow, QMenu, QTableWidget, QTableWidgetItem
 
@@ -14,7 +15,7 @@ from config import AppConfig
 from tests.test_support import temporary_directory
 from tests.test_ui_workorder_start import settings_window
 from warehouse import ACTIONS, RECEIPT_ACTIONS, WarehouseItem
-from warehouse_ui import WarehouseBatchDialog, WarehouseWindowMixin
+from warehouse_ui import WarehouseBatchDialog, WarehouseWindowMixin, _track_review
 from workorder_selection import prepare_row_context_selection
 
 
@@ -259,6 +260,93 @@ class WarehouseUiTests(TestCase):
         for row in rows:
             host.table.selectionModel().select(host.table.model().index(row, 0),
                 QItemSelectionModel.Select | QItemSelectionModel.Rows)
+
+    def test_cancelled_sat_review_retained_only_until_thread_exits(self):
+        from tests.test_sat_review_usability import PendingRead
+        from technician_sat_ui import TechnicianSatDialog
+
+        host = Host()
+        self.addCleanup(host.deleteLater)
+        host.cfg.technician_sat_enabled = True
+        with patch.object(TechnicianSatDialog, 'start_preview'), \
+                patch('technician_sat_ui.get_fault_description', return_value=''), \
+                patch('technician_sat_ui.fault_description_checked', return_value=True):
+            host.open_technician_sat_batch([WarehouseItem('DEMO-0')])
+            dialog, = host._warehouse_dialogs
+            worker = PendingRead(dialog)
+            dialog._preview_worker = worker
+            worker.start()
+            try:
+                self.assertTrue(worker.entered.wait(1))
+                dialog.show()
+                dialog.reject()
+                self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+                self.assertTrue(isValid(dialog))
+                self.assertTrue(worker.stop_requested.is_set())
+                self.assertIn(dialog, host._warehouse_dialogs)
+            finally:
+                worker.release.set()
+                worker.wait(2000)
+            self.wait_for(lambda: not host._warehouse_dialogs)
+            self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+            self.assertFalse(isValid(dialog))
+
+    def test_progress_close_releases_owner_even_when_registered_late(self):
+        from technician_repair_ui import RepairDialog, RepairProgressDialog
+
+        host = Host()
+        self.addCleanup(host.deleteLater)
+        with patch('technician_repair_ui.get_fault_description', return_value=''):
+            owner = RepairDialog(WarehouseItem('DEMO-0'), host.cfg.workorder_start_selection,
+                                 host, autoload=False)
+        progress = RepairProgressDialog(owner)
+        owner.progress_dialog = progress
+        reviews = []
+        _track_review(owner, reviews)
+        progress.show()
+        progress.hide()
+        self.assertEqual(reviews, [owner])
+        progress.show()
+        self.assertTrue(progress.close())
+        self.assertFalse(reviews)
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertFalse(isValid(owner))
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertFalse(isValid(progress))
+
+    def test_closed_batch_waits_for_last_retry_before_release(self):
+        host = Host()
+        self.addCleanup(host.deleteLater)
+        self.select_rows(host, (0,))
+        host.open_warehouse_batch(host.warehouse_items(), 'receive')
+        batch, = host._warehouse_dialogs
+        for _ in range(2):
+            retry = WarehouseBatchDialog(batch.items, 'receive', host.open_ot_number, host)
+            _track_review(retry, batch._retry_dialogs, retry_of=batch)
+            retry.show()
+        first, last = batch._retry_dialogs
+        self.assertTrue(batch.close())
+        self.assertTrue(batch._waiting_for_retries)
+        self.assertTrue(first.close())
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertTrue(isValid(batch))
+        self.assertEqual(batch._retry_dialogs, [last])
+        self.assertTrue(last.close())
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertFalse(isValid(batch))
+        self.assertFalse(host._warehouse_dialogs)
+
+    def test_closed_reviews_leave_no_widgets_or_stale_references(self):
+        host = Host()
+        self.addCleanup(host.deleteLater)
+        self.select_rows(host, (0,))
+        for _ in range(3):
+            host.open_warehouse_batch(host.warehouse_items(), 'receive')
+            dialog, = host._warehouse_dialogs
+            self.assertTrue(dialog.close())
+            self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+            self.assertEqual(host._warehouse_dialogs, [])
+            self.assertFalse(host.findChildren(WarehouseBatchDialog))
 
     def test_setting_load_save_and_disabled_menu(self):
         window = settings_window()

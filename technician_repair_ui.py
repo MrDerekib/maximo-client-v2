@@ -102,6 +102,10 @@ class RepairProgressDialog(QDialog):
             'Validar duración y fechas','Confirmar acción y justificación','Verificar resultado en Maximo')
     def __init__(self,owner):
         super().__init__(owner.parent());self.owner=owner;self.current=-1;self.succeeded=False
+        # The progress window is a sibling. Back hides it for reuse, while
+        # closing it ends the managed repair and releases both windows.
+        owner.destroyed.connect(self.deleteLater)
+        self.finished.connect(owner._progress_closed)
         self.setWindowTitle('Progreso de reparación · OT '+owner.item.ot)
         self.resize(760,510)
         layout=QVBoxLayout(self)
@@ -514,6 +518,12 @@ class RepairDialog(QDialog):
             self.dates.setText(plan.start.replace('T',' ')+' → '+plan.end.replace('T',' '))
         except (ValueError,OverflowError):self.dates.setText('Introduce una duración y unas fechas válidas.')
 
+    def _progress_closed(self):
+        # Registration may happen after the progress window is constructed.
+        release = getattr(self, '_release_review', None)
+        if release is not None:
+            release()
+
     def is_running(self):return self._worker is not None and self._worker.isRunning()
 
     def launch(self,plan=None):
@@ -649,6 +659,7 @@ class RepairDialog(QDialog):
         dismiss = prompt.addButton('Cerrar aviso', QMessageBox.RejectRole)
         prompt.setDefaultButton(dismiss)
         prompt.exec()
+        prompt.deleteLater()
         if retry is not None and prompt.clickedButton() is retry:
             self.continue_repair()
         elif prompt.clickedButton() is back:

@@ -1,4 +1,5 @@
 import tests  # Isolate application data before importing product modules.
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import threading
@@ -7,6 +8,7 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
+import local_guard
 from tests.test_support import temporary_directory
 from update_checker import LatestRelease, UpdateDownloadCancelled, download_release_asset
 from update_installer import distributed_executable
@@ -29,6 +31,20 @@ class UpdatePackageTests(TestCase):
             source = download_release_asset(release, Path(directory) / "update")
             self.assertEqual(source.name, "MaximoDesktop")
             self.assertTrue((source / "MaximoDesktop.exe").is_file())
+
+    def test_download_waits_for_maintenance_and_marks_package(self):
+        release, response = self.package()
+        with temporary_directory() as directory, patch("update_checker.urllib.request.urlopen", return_value=response):
+            destination = Path(directory) / "update"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with local_guard.installation_guard():
+                    future = pool.submit(download_release_asset, release, destination)
+                    with self.assertRaises(TimeoutError):
+                        future.result(timeout=0.2)
+                    self.assertFalse(destination.exists())
+                self.assertTrue((future.result(timeout=3) / "MaximoDesktop.exe").is_file())
+            self.assertTrue(local_guard.owner_alive(destination / ".md-owner"))
+            self.assertEqual((destination / ".md-version").read_text(), release.tag)
 
     def test_bad_digest_is_rejected_before_extracting(self):
         release, response = self.package()

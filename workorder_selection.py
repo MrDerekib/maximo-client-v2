@@ -1,4 +1,5 @@
 """Persistent OT marks, independent of the active row, with a full-cell gutter."""
+from weakref import WeakValueDictionary
 from shiboken6 import isValid
 from appearance import readable_color
 from warehouse import workorder_status_label
@@ -102,6 +103,13 @@ def action_rows(table):
 
 
 class WorkorderSelection(QObject):
+    # Preserve installation order without keeping closed tables alive.
+    _registered = WeakValueDictionary()
+
+    @classmethod
+    def live_filters(cls):
+        return [selector for selector in cls._registered.values() if isValid(selector)]
+
     def __init__(self,table,parent=None,*,compact=False,tracking_column=None):
         super().__init__(parent or table)
         self.table=table;table._ot_selector=self;self.compact=compact;self.enabled=False
@@ -128,6 +136,7 @@ class WorkorderSelection(QObject):
         self.all_checkbox.setToolTip('Seleccionar o desmarcar todas las filas visibles')
         self.all_checkbox.clicked.connect(self._toggle_all)
         QApplication.instance().installEventFilter(self)
+        self._registered[id(self)] = self
         table.selectionModel().selectionChanged.connect(self._selection_changed)
         model=table.model()
         for signal in (model.modelReset,model.rowsInserted,model.rowsRemoved,model.layoutChanged):signal.connect(self._queue_refresh)

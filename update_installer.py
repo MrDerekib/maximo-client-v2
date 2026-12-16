@@ -1,12 +1,30 @@
 """Aplica una actualización descargada tras cerrar Maximo Desktop."""
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 from app_paths import LOG_DIR
+from local_guard import mark_owner
+
+LOG_LIMIT = 1024 * 1024
+LOG_COPIES = 2
+
+
+def _rotate_log(path):
+    try:
+        if path.stat().st_size >= LOG_LIMIT:
+            for index in range(LOG_COPIES, 0, -1):
+                source = path if index == 1 else path.with_name(f"{path.name}.{index - 1}")
+                if source.exists():
+                    source.replace(path.with_name(f"{path.name}.{index}"))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logging.warning("No se pudo rotar el registro del instalador.")
 
 
 def distributed_executable() -> Path | None:
@@ -25,6 +43,7 @@ def start_update(installed_executable: Path, source_dir: Path) -> None:
     script = source.parent / "apply-update.cmd"
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / "update-installer.log"
+    _rotate_log(log_path)
     script.write_text(
         "@echo off\r\nsetlocal EnableExtensions\r\n"
         f"set \"PID_TO_WAIT={os.getpid()}\"\r\n"
@@ -51,4 +70,12 @@ def start_update(installed_executable: Path, source_dir: Path) -> None:
         encoding="utf-8",
     )
     flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.Popen(["cmd.exe", "/c", str(script)], close_fds=True, creationflags=flags)
+    # Si el aplicador falla, su script puede quedar en disco. Sin marcador
+    # fiable se conserva el paquete, igual que con aplicadores antiguos.
+    marker = script.with_suffix(".owner")
+    marker.unlink(missing_ok=True)
+    process = subprocess.Popen(["cmd.exe", "/c", str(script)], close_fds=True, creationflags=flags)
+    try:
+        mark_owner(script.parent, pid=process.pid, name=marker.name)
+    except OSError:
+        logging.warning("No se pudo identificar al aplicador de actualización.")
