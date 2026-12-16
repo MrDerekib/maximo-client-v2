@@ -1,3 +1,4 @@
+from contextlib import closing
 import tests  # Isolate application data before importing product modules.
 import shutil
 import sqlite3
@@ -22,7 +23,7 @@ class DetailedDescriptionTests(unittest.TestCase):
         connection_patch.start()
         self.addCleanup(connection_patch.stop)
         db.init_db()
-        with sqlite3.connect(database) as conn:
+        with closing(sqlite3.connect(database)) as conn, conn:
             conn.executemany(
                 "INSERT INTO maximo (OT, Activo) VALUES (?, 1)", [("100",), ("200",)],
             )
@@ -48,8 +49,8 @@ class DetailedDescriptionTests(unittest.TestCase):
 
     def test_detail_uses_the_same_loaded_ot_as_fault(self):
         driver = Mock()
-        with patch.object(updater, "fault_description_candidates", return_value=["100"]), \
-             patch.object(updater, "detailed_description_candidates", return_value=["100"]), \
+        with patch.object(updater, "open_information_record"), \
+             patch.object(updater, "information_candidates", return_value=[db.InformationRequest("100",None,("fault","detail"))]), \
              patch.object(updater, "create_edge_profile", return_value="C:/detail-profile"), \
              patch.object(updater, "setup_driver", return_value=driver), \
              patch.object(updater, "login"), patch.object(updater, "open_workorders_app"), \
@@ -58,7 +59,7 @@ class DetailedDescriptionTests(unittest.TestCase):
              patch.object(updater, "apply_fault_description", return_value=True), \
              patch.object(updater, "apply_detailed_description", return_value=True), \
              patch.object(updater, "cleanup_edge_profile"):
-            self.assertEqual(updater.enrich_fault_descriptions(include_detail=True), 2)
+            self.assertEqual(updater.read_workorder_information(preset='full'), 2)
         read_detail.assert_called_once_with(driver, "100", already_loaded=True, cancel_event=None)
         driver.quit.assert_called_once()
 
@@ -69,7 +70,9 @@ class DetailedDescriptionTests(unittest.TestCase):
 
     def test_second_detail_refreshes_maximo_view(self):
         driver = Mock()
-        with patch.object(updater, "detailed_description_candidates", return_value=["100", "200"]), \
+        with patch.object(updater, "open_information_record"), \
+             patch.object(updater, "information_candidates", return_value=[
+                 db.InformationRequest(ot, None, ("detail",)) for ot in ["100", "200"]]), \
              patch.object(updater, "create_edge_profile", return_value="C:/detail-profile"), \
              patch.object(updater, "setup_driver", return_value=driver), \
              patch.object(updater, "login"), \
@@ -79,14 +82,16 @@ class DetailedDescriptionTests(unittest.TestCase):
              ]) as read_detail, \
              patch.object(updater, "apply_detailed_description", return_value=True), \
              patch.object(updater, "cleanup_edge_profile"):
-            self.assertEqual(updater.enrich_fault_descriptions(include_fault=False, include_detail=True), 2)
+            self.assertEqual(updater.read_workorder_information(preset='full'), 2)
         self.assertEqual(open_app.call_count, 2)
         driver.refresh.assert_called_once()
         self.assertEqual(read_detail.call_count, 2)
 
     def test_incomplete_popup_is_recovered_before_next_ot(self):
         driver = Mock()
-        with patch.object(updater, "detailed_description_candidates", return_value=["100", "200"]), \
+        with patch.object(updater, "open_information_record"), \
+             patch.object(updater, "information_candidates", return_value=[
+                 db.InformationRequest(ot, None, ("detail",)) for ot in ["100", "200"]]), \
              patch.object(updater, "create_edge_profile", return_value="C:/detail-profile"), \
              patch.object(updater, "setup_driver", return_value=driver), \
              patch.object(updater, "login"), patch.object(updater, "open_workorders_app") as open_app, \
@@ -96,7 +101,7 @@ class DetailedDescriptionTests(unittest.TestCase):
              patch.object(updater, "mark_detailed_description_attempt") as mark_attempt, \
              patch.object(updater, "apply_detailed_description", return_value=True), \
              patch.object(updater, "cleanup_edge_profile"):
-            self.assertEqual(updater.enrich_fault_descriptions(include_fault=False, include_detail=True), 1)
+            self.assertEqual(updater.read_workorder_information(preset='full'), 1)
         mark_attempt.assert_called_once_with("100")
         self.assertEqual(open_app.call_count, 2)
         driver.refresh.assert_called_once()
@@ -112,15 +117,17 @@ class DetailedDescriptionTests(unittest.TestCase):
             cancel.set()
             raise RuntimeError("Lectura cancelada")
 
-        with patch.object(updater, "detailed_description_candidates", return_value=["100", "200"]), \
+        with patch.object(updater, "open_information_record"), \
+             patch.object(updater, "information_candidates", return_value=[
+                 db.InformationRequest(ot, None, ("detail",)) for ot in ["100", "200"]]), \
              patch.object(updater, "create_edge_profile", return_value="C:/detail-profile"), \
              patch.object(updater, "setup_driver", return_value=driver), \
              patch.object(updater, "login"), patch.object(updater, "open_workorders_app"), \
              patch.object(updater, "read_workorder_detailed_description", side_effect=stop_on_first_read) as read_detail, \
              patch.object(updater, "mark_detailed_description_attempt") as mark_attempt, \
              patch.object(updater, "cleanup_edge_profile"):
-            self.assertEqual(updater.enrich_fault_descriptions(
-                include_fault=False, include_detail=True, cancel_event=cancel,
+            self.assertEqual(updater.read_workorder_information(
+                preset='full', cancel_event=cancel,
             ), 0)
         read_detail.assert_called_once()
         mark_attempt.assert_not_called()
@@ -129,7 +136,9 @@ class DetailedDescriptionTests(unittest.TestCase):
 
     def test_three_consecutive_popup_errors_stop_the_batch(self):
         driver = Mock()
-        with patch.object(updater, "detailed_description_candidates", return_value=["100", "200", "300", "400"]), \
+        with patch.object(updater, "open_information_record"), \
+             patch.object(updater, "information_candidates", return_value=[
+                 db.InformationRequest(ot, None, ("detail",)) for ot in ["100", "200", "300", "400"]]), \
              patch.object(updater, "create_edge_profile", return_value="C:/detail-profile"), \
              patch.object(updater, "setup_driver", return_value=driver), \
              patch.object(updater, "login"), patch.object(updater, "open_workorders_app"), \
@@ -137,7 +146,7 @@ class DetailedDescriptionTests(unittest.TestCase):
              patch.object(updater, "mark_detailed_description_attempt") as mark_attempt, \
              patch.object(updater, "cleanup_edge_profile"):
             with self.assertRaisesRegex(RuntimeError, "3 fallos consecutivos"):
-                updater.enrich_fault_descriptions(include_fault=False, include_detail=True)
+                updater.read_workorder_information(preset='full')
         self.assertEqual(read_detail.call_count, 3)
         self.assertEqual(mark_attempt.call_count, 3)
         driver.quit.assert_called_once()
@@ -154,18 +163,22 @@ class DetailedDescriptionTests(unittest.TestCase):
             cancel.set()
             return "Detalle leído", "<p>Detalle leído</p>"
 
-        with patch.object(updater, "detailed_description_candidates", return_value=["100", "200"]), \
+        with patch.object(updater, "open_information_record"), \
+             patch.object(updater, "information_candidates", return_value=[
+                 db.InformationRequest(ot, None, ("detail",)) for ot in ["100", "200"]]), \
              patch.object(updater, "create_edge_profile", return_value="C:/detail-profile"), \
              patch.object(updater, "setup_driver", return_value=driver), \
              patch.object(updater, "login"), patch.object(updater, "open_workorders_app"), \
              patch.object(updater, "read_workorder_detailed_description", side_effect=finish_then_cancel) as read_detail, \
              patch.object(updater, "apply_detailed_description", return_value=True) as save_detail, \
              patch.object(updater, "cleanup_edge_profile"):
-            self.assertEqual(updater.enrich_fault_descriptions(
-                include_fault=False, include_detail=True, cancel_event=cancel,
+            self.assertEqual(updater.read_workorder_information(
+                preset='full', cancel_event=cancel,
             ), 1)
         read_detail.assert_called_once()
-        save_detail.assert_called_once_with("100", "Detalle leído", "<p>Detalle leído</p>")
+        save_detail.assert_called_once()
+        self.assertEqual(save_detail.call_args.args, ("100", "Detalle leído", "<p>Detalle leído</p>"))
+        self.assertTrue(save_detail.call_args.kwargs["read_at"])
         driver.quit.assert_called_once()
 
     def test_cancelled_wait_does_not_wait_for_timeout(self):

@@ -28,7 +28,7 @@ class ActivityIconTests(TestCase):
         fixture=fixtures.FilterTests('runTest');fixture.setUp()
         try:
             with fixture.qt_window() as (window,qt):
-                with patch.object(window,'_credentials_ready',return_value=True),patch.object(window,'_start_task') as task,patch.object(qt.QMessageBox,'critical'),patch.object(window,'start_background_reconcile'):
+                with patch.object(window,'_credentials_ready',return_value=True),patch.object(window,'_start_task') as task,patch.object(qt.QMessageBox,'critical'),patch.object(window,'start_background_information'):
                     window.update_now();self.assertTrue(window.update_icon.running)
                     task.call_args.args[1]((0,0));self.assertFalse(window.update_icon.running)
                     window.update_now();self.assertTrue(window.update_icon.running)

@@ -36,7 +36,7 @@ class SettingsLayoutTests(TestCase):
                 ['General','Datos y sincronización','Técnico y extensión','Almacén'])
             for index, names in enumerate((
                 ('access_card','app_updates_card','appearance_card'),
-                ('sync_card','maintenance_card','fault_descriptions_card','priorities_card','paths_card'),
+                ('sync_card','information_card','priorities_card','paths_card'),
                 ('edge_extension_card','printing_card','technician_sat_card'),
                 ('warehouse_card',))):
                 page=window.settings_tabs.widget(index)

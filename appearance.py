@@ -347,6 +347,11 @@ def presence_style(active, priority, colors) -> tuple[str, bool]:
     return readable_color(tone, [colors['surface'], colors['subtle']], 4.5), True
 
 
+def checked_outside_color(colors) -> str:
+    """Dimmed, still readable foreground for a date that is a direct check, not a listing sighting."""
+    return readable_color(colors['muted'], [colors['surface'], colors['subtle']], 4.5)
+
+
 def component_css(colors, assets_dir):
     """Shared Qt surfaces: never snapshot a palette into an individual dialog."""
     arrow = (assets_dir / ('chevron-down-light.svg' if is_dark(colors) else 'chevron-down-dark.svg')).as_posix()

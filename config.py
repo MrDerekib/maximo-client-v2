@@ -25,6 +25,7 @@ LEGACY_CONFIG_PATH = BASE_DIR / "config.json"
 LAB_SHARED_CACHE_ROOT = r"\\11DESCZC5087DQJ\MD-Compartido"
 LAB_SHARED_CACHE_BACKUP = r"\\11DESCZC5087DQM\Laboratorio Badalona\Indra\MD-Compartido"
 DEFAULT_REPAIR_ORIGIN_PROJECTS = ("ATM", "Línea 9")
+MAX_INACTIVE_GRACE_HOURS = 365 * 24
 _legacy_cleanup_attempted = False
 
 
@@ -44,6 +45,13 @@ def validate_shared_cache_root(value):
     return str(parsed)
 
 
+def _batch_size(value):
+    try:
+        return min(100, max(1, int(value))) if not isinstance(value, bool) else 5
+    except (TypeError, ValueError, OverflowError):
+        return 5
+
+
 @dataclass
 class AppConfig:
     maximo_url: str = "https://eam.indraweb.net/maximo/"
@@ -58,6 +66,9 @@ class AppConfig:
     shared_cache_root: str = ""
     shared_cache_backup: str = ""
     shared_cache_defaults_applied: bool = False
+    information_preset: str | None = None
+    information_batch_size: int | None = None
+    # Accepted on import and mirrored for older installations.
     reconciliation_enabled: bool = True
     reconciliation_batch_size: int = 5
     fault_descriptions_enabled: bool = False
@@ -98,21 +109,52 @@ class AppConfig:
     window_maximized: bool = False
     sidebar_collapsed: bool = False
     sidebar_width: int = 226
+    inactive_visibility: str = "show"
+    inactive_grace_hours: int = 24
+
+    def set_information(self, preset, batch):
+        self.information_preset = preset if preset in ("off", "status", "full") else "off"
+        self.information_batch_size = _batch_size(batch)
+        self.reconciliation_enabled = self.information_preset != "off"
+        self.fault_descriptions_enabled = self.detailed_descriptions_enabled = self.full_information
+        self.reconciliation_batch_size = self.fault_description_batch_size = self.information_batch_size
+
+    @property
+    def full_information(self):
+        return self.information_preset == "full"
+
+    @property
+    def inactive_hours(self) -> int | None:
+        """None keeps all records visible. Zero hides inactive records immediately."""
+        if self.inactive_visibility == "grace":
+            return self.inactive_grace_hours
+        return 0 if self.inactive_visibility == "hide" else None
 
     def __post_init__(self):
         self.download_dir = str(DOWNLOAD_DIR)
         self.dest_folder = str(EXPORT_DIR)
         self.db_path = str(DB_PATH)
+        if self.inactive_visibility not in ("show", "hide", "grace"):
+            self.inactive_visibility = "show"
+        if type(self.inactive_grace_hours) is not int or not 1 <= self.inactive_grace_hours <= MAX_INACTIVE_GRACE_HOURS:
+            self.inactive_grace_hours = 24
         if self.background_edge_mode not in ("headless", "fallback", "desktop"):
             self.background_edge_mode = "headless"
-        try:
-            self.reconciliation_batch_size = min(100, max(1, int(self.reconciliation_batch_size)))
-        except (TypeError, ValueError):
-            self.reconciliation_batch_size = 5
-        try:
-            self.fault_description_batch_size = min(100, max(1, int(self.fault_description_batch_size)))
-        except (TypeError, ValueError):
-            self.fault_description_batch_size = 5
+        preset = self.information_preset
+        descriptions = self.fault_descriptions_enabled is True or self.detailed_descriptions_enabled is True
+        if preset is None:
+            preset = "full" if descriptions else "status" if self.reconciliation_enabled is True else "off"
+        batch = self.information_batch_size
+        if batch is None:
+            status_batch = _batch_size(self.reconciliation_batch_size)
+            description_batch = _batch_size(self.fault_description_batch_size)
+            if descriptions and not self.reconciliation_enabled:
+                batch = description_batch
+            elif self.reconciliation_enabled and not descriptions:
+                batch = status_batch
+            else:
+                batch = max(status_batch, description_batch)
+        self.set_information(preset, batch)
         for attribute, default in (
             ("priority_tmb_validity", "daily"),
             ("priority_l9_validity", "daily"),
@@ -197,6 +239,7 @@ def _atomic_json(path: Path, data: dict) -> None:
 
 
 def _config_data(cfg: AppConfig) -> dict:
+    cfg.set_information(cfg.information_preset, cfg.information_batch_size)
     data = asdict(cfg)
     data.pop("username", None)
     data.pop("password", None)

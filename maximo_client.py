@@ -10,6 +10,8 @@ from login_guard import (
 import os
 import json
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import re
 import base64
 import hashlib
 import time
@@ -451,26 +453,84 @@ def read_workorder_status(driver, ot: str, *, already_loaded=False, cancel_event
     return " ".join((value or "").split())
 
 
-def read_workorder_fault_description(driver, ot: str, cancel_event=None) -> str:
-    """Busca una OT y devuelve la descripción de avería del campo mx46-tb."""
+STATUS_DATE_ATTRIBUTES = ("dojovalue", "title", "prekeyvalue", "value")
+_STATUS_DATE_TEXT = re.compile(
+    r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{4}|\d{2})[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
+
+
+def parse_status_change_time(attributes, *, now=None):
+    """Pure: ISO UTC of the status date from the attributes of the mx74-tb element, or None.
+
+    `attributes` maps attribute names to their text (missing, None or empty are ignored).
+    `dojovalue` carries epoch milliseconds (13 digits). Otherwise title, prekeyvalue and value
+    are read as dd/mm/yy[yy] HH:MM[:SS] (separators / . -). ASSUMPTION: Maximo shows the date
+    in the user's own zone, which is this PC's local zone, so a displayed time is interpreted as
+    local (`astimezone()`); epoch milliseconds are absolute. Dates before 2000 or in the future
+    (the same rule as `shared_history.usable`, which discards them later) are implausible and
+    ignored, so noise never becomes a business date and a future `changed_at` is never published."""
+    now = now or datetime.now(timezone.utc)
+    low, high = datetime(2000, 1, 1, tzinfo=timezone.utc), now
+
+    def plausible(moment):
+        return low <= moment <= high
+
+    millis = str(attributes.get("dojovalue") or "").strip()
+    if len(millis) == 13 and millis.isascii() and millis.isdigit():
+        try:
+            moment = datetime.fromtimestamp(int(millis) / 1000, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            moment = None
+        if moment is not None and plausible(moment):
+            return moment.isoformat()
+    for name in ("title", "prekeyvalue", "value"):
+        text = " ".join(str(attributes.get(name) or "").replace("\xa0", " ").split())
+        match = _STATUS_DATE_TEXT.fullmatch(text)
+        if not match:
+            continue
+        day, month, year, hour, minute, second = match.groups()
+        year = int(year) + (2000 if len(year) == 2 else 0)
+        try:
+            moment = datetime(year, int(month), int(day), int(hour), int(minute),
+                              int(second or 0)).astimezone(timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            continue
+        if plausible(moment):
+            return moment.isoformat()
+    return None
+
+
+def read_status_change_time(driver):
+    """Optional Maximo business date, independent of when MD read the form."""
+    try:
+        fields = driver.find_elements(By.ID, "mx74-tb")
+        if not isinstance(fields, list) or not fields:
+            return None
+        field = fields[0]
+        return parse_status_change_time({name: field.get_attribute(name) for name in STATUS_DATE_ATTRIBUTES})
+    except Exception:
+        # Optional metadata must never invalidate a successful status read.
+        logging.debug("Fecha de estado no disponible")
+    return None
+
+
+def open_information_record(driver, ot, cancel_event=None):
+    """Navigate once and confirm the OT before accessing any individual field."""
     search_box = wait_for(
         driver, EC.element_to_be_clickable((By.ID, "quicksearch")),
-        "búsqueda rápida de OT para descripción de avería", timeout=20, cancel_event=cancel_event,
+        "búsqueda rápida de OT", timeout=20, cancel_event=cancel_event,
     )
     search_box.clear()
-    search_box.send_keys(ot)
+    search_box.send_keys(str(ot).strip())
     search_box.send_keys(Keys.RETURN)
-    target_ot = str(ot).strip()
+    wait_for(driver, lambda browser: (
+        browser.find_element(By.ID, "mx45-tb").get_attribute("value") or ""
+    ).strip() == str(ot).strip(), f"carga de la OT {ot}", timeout=20, cancel_event=cancel_event)
 
-    def current_workorder_is_loaded(browser):
-        current_ot = browser.find_element(By.ID, "mx45-tb").get_attribute("value")
-        return str(current_ot or "").strip() == target_ot
 
-    wait_for(
-        driver,
-        current_workorder_is_loaded,
-        f"carga de la OT {target_ot} para descripción de avería", timeout=20, cancel_event=cancel_event,
-    )
+def read_workorder_fault_description(driver, ot: str, cancel_event=None, *, already_loaded=False) -> str:
+    """Read the fault from the verified OT, optionally reusing the open form."""
+    if not already_loaded:
+        open_information_record(driver, ot, cancel_event)
     fault_field = wait_for(
         driver, EC.visibility_of_element_located((By.ID, "mx46-tb")),
         f"descripción de avería de la OT {ot}", timeout=15, cancel_event=cancel_event,
@@ -482,16 +542,7 @@ def read_workorder_fault_description(driver, ot: str, cancel_event=None) -> str:
 def read_workorder_detailed_description(driver, ot: str, already_loaded: bool = False, cancel_event=None) -> tuple[str, str]:
     """Read the long-description editor without accepting or changing the OT."""
     if not already_loaded:
-        search_box = wait_for(driver, EC.element_to_be_clickable((By.ID, "quicksearch")),
-                              "búsqueda rápida de OT para descripción detallada", timeout=20,
-                              cancel_event=cancel_event)
-        search_box.clear()
-        search_box.send_keys(str(ot).strip())
-        search_box.send_keys(Keys.RETURN)
-        wait_for(driver, lambda browser: (
-            browser.find_element(By.ID, "mx45-tb").get_attribute("value") or ""
-        ).strip() == str(ot).strip(), f"carga de la OT {ot} para descripción detallada",
-                 timeout=20, cancel_event=cancel_event)
+        open_information_record(driver, ot, cancel_event)
 
     icons = driver.find_elements(By.ID, "mx45-img2")
     if not icons or "img_longdescription_on" not in (icons[0].get_attribute("source") or ""):

@@ -124,25 +124,50 @@ class AppearanceUiTests(TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
+    # Applying the application stylesheet repolishes every widget (about a second per switch, see
+    # docs/pruebas.md), so the stylesheet itself is exercised on representative combinations and the
+    # rest of the matrix checks everything that does not depend on it.
+    REAL_STYLESHEET_COMBINATIONS = (('light', 'normal'), ('dark', 'normal'), ('dark', 'contrast'),
+                                    ('light', 'comfortable'), ('dracula', 'custom'))
+
+    def switch_and_check(self, window, qt, cells, selected, theme, profile):
+        with qt.QSignalBlocker(window.theme_combo), qt.QSignalBlocker(window.legibility_combo):
+            window.theme_combo.setCurrentIndex(window.theme_combo.findData(theme))
+            window.legibility_combo.setCurrentIndex(window.legibility_combo.findData(profile))
+        with patch.object(qt, 'fetch_data') as fetch, patch.object(qt, 'QTableWidgetItem', wraps=qt.QTableWidgetItem) as create:
+            window.preview_theme()
+            fetch.assert_not_called()
+            create.assert_not_called()
+        self.assertEqual([window.table.item(i, 1) for i in range(window.table.rowCount())], cells)
+        self.assertEqual([i.row() for i in window.table.selectionModel().selectedRows()], selected)
+        self.assertEqual(qt.ACTIVE_PROFILE, profile)
+        self.assertEqual(qt.ACTIVE_THEME, theme)
+        self.assertEqual(window.table.verticalHeader().defaultSectionSize(), qt.ACTIVE_LEGIBILITY.row_height)
+
+    def test_switching_profiles_with_the_real_stylesheet_keeps_cells_and_selection(self):
+        with self.fixture.qt_window() as (window, qt):
+            try:
+                cells = [window.table.item(i, 1) for i in range(window.table.rowCount())]
+                window.table.selectRow(1)
+                selected = [i.row() for i in window.table.selectionModel().selectedRows()]
+                for theme, profile in self.REAL_STYLESHEET_COMBINATIONS:
+                    with self.subTest(theme=theme, profile=profile):
+                        self.switch_and_check(window, qt, cells, selected, theme, profile)
+            finally:
+                qt.apply_application_theme(qt.QApplication.instance(), 'light', 'normal')
+
     def test_switching_profiles_preserves_cells_selection_and_no_query(self):
         with self.fixture.qt_window() as (window, qt):
             try:
                 cells = [window.table.item(i, 1) for i in range(window.table.rowCount())]
                 window.table.selectRow(1)
                 selected = [i.row() for i in window.table.selectionModel().selectedRows()]
-                for theme in THEME_PALETTES:
-                    for profile in PROFILES:
-                        with qt.QSignalBlocker(window.theme_combo), qt.QSignalBlocker(window.legibility_combo):
-                            window.theme_combo.setCurrentIndex(window.theme_combo.findData(theme))
-                            window.legibility_combo.setCurrentIndex(window.legibility_combo.findData(profile))
-                        with patch.object(qt, 'fetch_data') as fetch, patch.object(qt, 'QTableWidgetItem', wraps=qt.QTableWidgetItem) as create:
-                            window.preview_theme()
-                            fetch.assert_not_called()
-                            create.assert_not_called()
-                        self.assertEqual([window.table.item(i, 1) for i in range(window.table.rowCount())], cells)
-                        self.assertEqual([i.row() for i in window.table.selectionModel().selectedRows()], selected)
-                        self.assertEqual(qt.ACTIVE_PROFILE, profile)
-                        self.assertEqual(window.table.verticalHeader().defaultSectionSize(), qt.ACTIVE_LEGIBILITY.row_height)
+                # Every theme x profile, without the repolish of the global stylesheet.
+                with patch.object(qt.QApplication, 'setStyleSheet'):
+                    for theme in THEME_PALETTES:
+                        for profile in PROFILES:
+                            with self.subTest(theme=theme, profile=profile):
+                                self.switch_and_check(window, qt, cells, selected, theme, profile)
                 with patch.object(qt, "fetch_data") as fetch:
                     window.tracking_colors_check.setChecked(True)
                     fetch.assert_not_called()

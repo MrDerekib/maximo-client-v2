@@ -3,7 +3,7 @@
 Only trusted peers with the same LAB-BAD data scope may use this repository.
 No credentials, browser profiles, or SQLite files are written to the share.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -90,11 +90,15 @@ def exclusive(path):
         try:
             yield stream
         finally:
-            stream.seek(0)
-            if os.name == 'nt':
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(stream, fcntl.LOCK_UN)
+            try:
+                stream.seek(0)
+                if os.name == 'nt':
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(stream, fcntl.LOCK_UN)
+            except OSError:
+                # The share dropped while held; closing the handle releases the lock anyway.
+                logging.debug('No se pudo liberar un bloqueo de una carpeta compartida desconectada')
 
 
 def client_identity(local_directory):
@@ -142,16 +146,22 @@ class SharedCache:
 
     @contextmanager
     def reserve(self, kind, ot):
-        path = self.path('reservas', kind, ot, '.lock')
-        if self.route:
-            parent = self.route.control / "reservas" / kind
-            parent.mkdir(parents=True, exist_ok=True)
-            path = parent / path.name
-        with exclusive(path):
-            # Informational only: the open OS handle is the authority.
+        # One reservation per visit. Hold both legacy locks in a fixed order
+        # when reading both categories so older clients also see a busy OT.
+        kinds = (kind,) if isinstance(kind, str) else tuple(sorted(set(kind)))
+        with ExitStack() as stack:
+            for category in kinds:
+                path = self.path('reservas', category, ot, '.lock')
+                if self.route:
+                    # Held in every online coordination folder, so a client that sees only one
+                    # folder still excludes the others.
+                    stack.enter_context(self.route.locked(Path('reservas') / category / path.name))
+                else:
+                    stack.enter_context(exclusive(path))
+            if self.route:
+                path = self.route.control / 'reservas' / kinds[-1] / path.name
             atomic_json(path.with_suffix('.json'), dict(self.client, ot=str(ot), started_at=utc_now()))
-            logging.info('Caché compartida: reserva %s %s · %s · %s', kind, ot,
-                         self.client['user'], self.client['computer'])
+            logging.info('Caché compartida: reserva %s %s', kinds, ot)
             yield
 
     def read(self, kind, ot, identity, max_age=None):
@@ -187,12 +197,18 @@ class SharedCache:
 
     def publish(self, kind, ot, identity, fields):
         """Caller holds reservation across read/query/publish. Only successes enter fields."""
-        if not fields:
-            return
-        result = dict(schema=SCHEMA, kind=kind, ot=str(ot), identity=identity,
-                      observed_at=utc_now(), consultation_id=uuid4().hex,
-                      producer=self.client, fields=fields)
+        self.publish_information(ot, identity, {kind: fields})
+
+    def publish_information(self, ot, identity, categories):
+        """One routed publication and consultation ID, one atomic file per legacy category."""
         from shared_replica import routed_write
+        consultation_id = uuid4().hex
+        observed_at = utc_now()
         with routed_write(self):
-            atomic_json(self.path('datos', kind, ot, '.json'), result)
-        logging.info('Caché compartida: publicado %s %s', kind, ot)
+            for kind, fields in categories.items():
+                if fields:
+                    result = dict(schema=SCHEMA, kind=kind, ot=str(ot), identity=identity,
+                                  observed_at=observed_at, consultation_id=consultation_id,
+                                  producer=self.client, fields=fields)
+                    atomic_json(self.path('datos', kind, ot, '.json'), result)
+        logging.info('Caché compartida: información publicada para OT %s', ot)

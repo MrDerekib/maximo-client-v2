@@ -27,34 +27,38 @@ class ThemeSurfaceTests(TestCase):
             with patch('PySide6.QtCore.QThread.start',side_effect=AssertionError('No jobs in theme tests')):
                 surfaces=create_surfaces(main,Path(self.fixture.temp_path)/'reports')
                 try:
-                    for theme in qt.THEME_PALETTES:
-                        for profile in ('normal','comfortable','contrast'):
-                            qt.apply_application_theme(QApplication.instance(),theme,profile)
-                            QApplication.processEvents()
-                            colors=qt.ACTIVE_COLORS
-                            for name,widget in surfaces.items():
-                                with self.subTest(theme=theme,profile=profile,surface=name):
-                                    widget.ensurePolished()
-                                    if isinstance(widget,QDialog) and name!='activity':
-                                        self.assertEqual(widget.palette().color(QPalette.Window).name(),colors['canvas'])
-                                    for control in widget.findChildren(QPlainTextEdit)+widget.findChildren(QLineEdit)+widget.findChildren(QDateTimeEdit):
-                                        control.ensurePolished()
-                                        if not control.isEnabled():continue
-                                        self.assertGreaterEqual(contrast_ratio(control.palette().color(QPalette.Text).name(),control.palette().color(QPalette.Base).name()),4.5)
-                            repair=surfaces['repair-close']
-                            self.assertEqual(repair.review_panel.palette().color(QPalette.Window).name(),colors['canvas'])
-                            self.assertEqual(repair.fault.palette().color(QPalette.WindowText).name(),colors['text'])
-                            self.assertEqual(repair.time.palette().color(QPalette.Base).name(),colors['surface'])
-                            confirmation=surfaces['message-confirmation']
-                            label=confirmation.findChild(QLabel,'qt_msgbox_label');label.ensurePolished()
-                            self.assertEqual(label.palette().color(QPalette.WindowText).name(),colors['text'])
-                            self.assertEqual(surfaces['repair-progress'].message.palette().color(QPalette.WindowText).name(),colors['text'])
-                            self.assertEqual(surfaces['release-notes'].browser.palette().color(QPalette.Base).name(),colors['surface'])
-                            calendar=surfaces['calendar'];calendar.ensurePolished()
-                            self.assertEqual(calendar.weekdayTextFormat(Qt.Monday).foreground().color().name(),colors['text'])
-                            self.assertEqual(calendar.weekdayTextFormat(Qt.Sunday).foreground().color().name(),colors['danger'])
-                            self.assertIsNotNone(calendar.findChild(QToolButton,'qt_calendar_prevmonth'))
-                            self.assertFalse(calendar.findChild(QToolButton,'qt_calendar_prevmonth').icon().isNull())
+                    # Each switch repolishes every open surface (1.5-2 s): every theme once, rotating the
+                    # three profiles so each one meets light and dark themes (profiles do not depend on
+                    # the theme: test_appearance covers their palettes on every theme).
+                    profiles=('normal','comfortable','contrast')
+                    combinations=[(theme,profiles[index%3]) for index,theme in enumerate(qt.THEME_PALETTES)]
+                    for theme,profile in combinations:
+                        qt.apply_application_theme(QApplication.instance(),theme,profile)
+                        QApplication.processEvents()
+                        colors=qt.ACTIVE_COLORS
+                        for name,widget in surfaces.items():
+                            with self.subTest(theme=theme,profile=profile,surface=name):
+                                widget.ensurePolished()
+                                if isinstance(widget,QDialog) and name!='activity':
+                                    self.assertEqual(widget.palette().color(QPalette.Window).name(),colors['canvas'])
+                                for control in widget.findChildren(QPlainTextEdit)+widget.findChildren(QLineEdit)+widget.findChildren(QDateTimeEdit):
+                                    control.ensurePolished()
+                                    if not control.isEnabled():continue
+                                    self.assertGreaterEqual(contrast_ratio(control.palette().color(QPalette.Text).name(),control.palette().color(QPalette.Base).name()),4.5)
+                        repair=surfaces['repair-close']
+                        self.assertEqual(repair.review_panel.palette().color(QPalette.Window).name(),colors['canvas'])
+                        self.assertEqual(repair.fault.palette().color(QPalette.WindowText).name(),colors['text'])
+                        self.assertEqual(repair.time.palette().color(QPalette.Base).name(),colors['surface'])
+                        confirmation=surfaces['message-confirmation']
+                        label=confirmation.findChild(QLabel,'qt_msgbox_label');label.ensurePolished()
+                        self.assertEqual(label.palette().color(QPalette.WindowText).name(),colors['text'])
+                        self.assertEqual(surfaces['repair-progress'].message.palette().color(QPalette.WindowText).name(),colors['text'])
+                        self.assertEqual(surfaces['release-notes'].browser.palette().color(QPalette.Base).name(),colors['surface'])
+                        calendar=surfaces['calendar'];calendar.ensurePolished()
+                        self.assertEqual(calendar.weekdayTextFormat(Qt.Monday).foreground().color().name(),colors['text'])
+                        self.assertEqual(calendar.weekdayTextFormat(Qt.Sunday).foreground().color().name(),colors['danger'])
+                        self.assertIsNotNone(calendar.findChild(QToolButton,'qt_calendar_prevmonth'))
+                        self.assertFalse(calendar.findChild(QToolButton,'qt_calendar_prevmonth').icon().isNull())
                 finally:
                     close_surfaces(surfaces,main)
                     qt.apply_application_theme(QApplication.instance(),'light','normal')

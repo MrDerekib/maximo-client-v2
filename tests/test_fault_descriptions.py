@@ -60,14 +60,16 @@ class FaultDescriptionStorageTests(unittest.TestCase):
 class FaultDescriptionUpdaterTests(unittest.TestCase):
     def test_enrichment_reuses_one_headless_session(self):
         driver = Mock()
-        with patch.object(updater, "fault_description_candidates", return_value=["100", "200"]), \
+        with patch.object(updater, "open_information_record"), \
+             patch.object(updater, "information_candidates", return_value=[
+                 db.InformationRequest(ot, None, ("fault",)) for ot in ["100", "200"]]), \
              patch.object(updater, "create_edge_profile", return_value="C:/fault-profile"), \
              patch.object(updater, "setup_driver", return_value=driver) as setup, \
              patch.object(updater, "login"), patch.object(updater, "open_workorders_app"), \
              patch.object(updater, "read_workorder_fault_description", side_effect=["Avería A", "Avería B"]), \
              patch.object(updater, "apply_fault_description", return_value=True) as apply, \
              patch.object(updater, "cleanup_edge_profile") as cleanup:
-            self.assertEqual(updater.enrich_fault_descriptions(), 2)
+            self.assertEqual(updater.read_workorder_information('full'), 2)
         setup.assert_called_once_with(headless=True, profile_dir="C:/fault-profile")
         self.assertEqual(apply.call_count, 2)
         driver.quit.assert_called_once()

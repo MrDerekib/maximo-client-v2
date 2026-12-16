@@ -100,31 +100,156 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(states["1"], 1)
         self.assertEqual(states["2"], 0)
         self.assertTrue(last_seen)
+        self.assertEqual(db.fetch_data("2", "OT", "Todos", inactive_hours=0), [])
 
         restored = pd.DataFrame([("2", "Radio cabina", "002", "2026-02-01", "TMB", "REP", "RETENIDO", "LAB")])
         db.update_database_from_df(restored)
+        self.assertEqual(db.fetch_data("2", "OT", "Todos", inactive_hours=0)[0][0], "2")
         with closing(sqlite3.connect(self.path)) as conn:
             self.assertEqual(conn.execute("SELECT Activo FROM maximo WHERE OT='2'").fetchone()[0], 1)
 
-    def test_only_inactive_records_can_be_deleted(self):
-        import pandas as pd
-        db.update_database_from_df(pd.DataFrame([
-            ("1", "Radio cabina", "001", "2026-01-01", "TMB", "REP", "EN TALLER", "LAB")
-        ]))
-        self.assertFalse(db.delete_inactive_record("1"))
-        self.assertTrue(db.delete_inactive_record("2"))
-        with closing(sqlite3.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM maximo WHERE OT='2'").fetchone()[0], 0)
+    def test_inactive_visibility_defaults_validation_and_roundtrip(self):
+        from config import AppConfig, MAX_INACTIVE_GRACE_HOURS, _config_data
+        self.assertIsNone(AppConfig().inactive_hours)
+        self.assertIsNone(AppConfig(inactive_visibility=[]).inactive_hours)
+        self.assertEqual(AppConfig(inactive_visibility="hide").inactive_hours, 0)
+        for invalid in (None, True, 0, "x", -1, MAX_INACTIVE_GRACE_HOURS + 1):
+            self.assertEqual(AppConfig(inactive_visibility="grace", inactive_grace_hours=invalid).inactive_hours, 24)
+        cfg = AppConfig(inactive_visibility="grace", inactive_grace_hours=72)
+        self.assertEqual(AppConfig(**_config_data(cfg)).inactive_hours, 72)
 
-    def test_delete_all_inactive_records_keeps_active_rows(self):
+    def test_late_detection_starts_grace_only_once_until_reappearance(self):
+        import pandas as pd
+        present = pd.DataFrame([("1", "Radio cabina", "001", "2026-01-01", "TMB", "REP", "EN TALLER", "LAB")])
+        absent = pd.DataFrame([("2", "Radio cabina", "002", "2026-02-01", "TMB", "REP", "RETENIDO", "LAB")])
+        def state():
+            with closing(sqlite3.connect(self.path)) as conn:
+                return conn.execute("SELECT Activo, Ultima_vez_visto, Inactivo_desde FROM maximo WHERE OT='1'").fetchone()
+
+        last_seen = "2026-01-01T10:00:00"
+        db.update_database_from_df(present, shared_observation=last_seen)
+        detected = datetime(2026, 1, 15, 10)
+        with patch.object(db, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = detected
+            db.update_database_from_df(absent, shared_observation="2026-01-14T20:00:00")
+            first = state()
+            self.assertEqual(first, (0, last_seen, detected.astimezone().isoformat()))
+            db.update_database_from_df(present, shared_observation="2026-01-14T19:00:00")
+            self.assertEqual(state(), first)
+            clock.now.return_value = detected.replace(hour=11)
+            db.update_database_from_df(absent)
+            self.assertEqual(state(), first)
+            with patch("time.time", return_value=detected.timestamp() + 7200) as now:
+                self.assertEqual(db.next_inactive_expiry(2), now.return_value)
+                self.assertEqual(db.fetch_data("1", "OT", "Todos", inactive_hours=2)[0][0], "1")
+                self.assertEqual(db.fetch_data("1", "OT", "Todos", inactive_hours=0), [])
+                now.return_value += .001
+                self.assertEqual(db.fetch_data("1", "OT", "Todos", inactive_hours=2), [])
+            clock.now.return_value = detected.replace(day=16)
+            db.update_database_from_df(present)
+            self.assertEqual(state(), (1, "2026-01-16T10:00:00", None))
+            # Even a second import within the same second must detect a fresh absence.
+            db.update_database_from_df(absent)
+            self.assertEqual(state(), (0, "2026-01-16T10:00:00", clock.now.return_value.astimezone().isoformat()))
+
+    def test_failed_import_rolls_back_reactivation_and_absence(self):
+        import pandas as pd
+        listing = pd.DataFrame([("1", "Radio cabina", "001", "2026-01-01", "TMB", "REP", "EN TALLER", "LAB")])
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("UPDATE maximo SET Activo=0, Inactivo_desde='2026-01-15T10:00:00' WHERE OT='1'")
+            conn.execute("UPDATE maximo SET Activo=1 WHERE OT='2'")
+            conn.execute("""CREATE TRIGGER reject_absence BEFORE UPDATE OF Activo ON maximo
+                            WHEN NEW.Activo=0 BEGIN SELECT RAISE(ABORT, 'test'); END""")
+            conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.update_database_from_df(listing)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("SELECT Activo, Inactivo_desde FROM maximo WHERE OT IN ('1','2') ORDER BY OT").fetchall(),
+                             [(0, "2026-01-15T10:00:00"), (1, None)])
+
+    def test_existing_inactive_rows_keep_last_seen_after_additive_migration(self):
+        path = Path(self.temp_path) / "legacy.db"
+        seen = datetime(2026, 1, 15, 10)
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("CREATE TABLE client_migrations (name TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO client_migrations VALUES ('sync_status_v1')")
+            conn.execute("""CREATE TABLE maximo (OT TEXT PRIMARY KEY, Descripción TEXT, Nº_de_serie TEXT,
+                         Fecha TEXT, Cliente TEXT, Tipo_de_trabajo TEXT, Seguimiento TEXT, Planta TEXT,
+                         Activo INTEGER, Ultima_vez_visto TEXT)""")
+            conn.execute("INSERT INTO maximo (OT, Activo, Ultima_vez_visto) VALUES ('1', 0, ?)", (seen.isoformat(),))
+            conn.commit()
+        with patch.object(db, "get_connection", side_effect=lambda: sqlite3.connect(path)):
+            db.init_db()
+            db.init_db()
+            with closing(db.get_connection()) as conn:
+                self.assertEqual(conn.execute("SELECT OT, Activo, Ultima_vez_visto, Inactivo_desde FROM maximo").fetchall(),
+                                 [("1", 0, seen.isoformat(), None)])
+            with patch("time.time", return_value=seen.timestamp() + 3600):
+                self.assertEqual(len(db.fetch_data("", "OT", "Todos", inactive_hours=1)), 1)
+                self.assertEqual(db.next_inactive_expiry(1), seen.timestamp() + 3600)
+
+    def test_later_import_does_not_restart_grace_for_legacy_inactive_row(self):
+        import pandas as pd
+        seen = datetime(2026, 1, 15, 10)
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("UPDATE maximo SET Activo=0, Inactivo_desde=NULL, Ultima_vez_visto=? WHERE OT='1'",
+                         (seen.isoformat(),))
+            conn.commit()
+        db.update_database_from_df(pd.DataFrame([
+            ("2", "Radio cabina", "002", "2026-02-01", "TMB", "REP", "RETENIDO", "LAB")
+        ]))
+        with closing(sqlite3.connect(self.path)) as conn:
+            row = conn.execute("SELECT Activo, Inactivo_desde, Ultima_vez_visto FROM maximo WHERE OT='1'").fetchone()
+        self.assertEqual(row, (0, None, seen.isoformat()))
+        with patch("time.time", return_value=seen.timestamp() + 3601):
+            self.assertEqual(db.fetch_data("1", "OT", "Todos", inactive_hours=1), [])
+
+    def test_inactive_grace_is_inclusive_and_applies_to_choices_and_search(self):
+        seen = datetime(2026, 1, 15, 10)
+        end = seen.timestamp() + 3600
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.executemany("UPDATE maximo SET Activo=?, Ultima_vez_visto=? WHERE OT=?", [
+                (1, None, "1"), (0, seen.isoformat(), "2"),
+                (0, seen.astimezone().isoformat(), "3"), (None, None, "4")])
+            conn.commit()
+        with patch("time.time", return_value=end) as now:
+            self.assertEqual(db.next_inactive_expiry(1), end)
+            self.assertEqual(len(db.fetch_data("", "OT", "Todos", inactive_hours=1)), 4)
+            self.assertIn("OTRO", db.filter_choices(inactive_hours=1)["clients"])
+            now.return_value += .001
+            self.assertIsNone(db.next_inactive_expiry(1))
+            self.assertEqual(db.fetch_data("2,3", "OT", "Todos", inactive_hours=1), [])
+            self.assertEqual(db.fetch_data("Radio", "Descripción", "OTRO", inactive_hours=1), [])
+            self.assertEqual(db.fetch_data("", "OT", "Todos", {"tracking": ["RETENIDO"]}, inactive_hours=1), [])
+            choices = db.filter_choices(inactive_hours=1)
+            self.assertNotIn("OTRO", choices["clients"])
+            self.assertNotIn("RETENIDO", choices["tracking"])
+            self.assertNotIn("Radio taller", choices["equipment"])
+            self.assertEqual({row[0] for row in db.fetch_data("", "OT", "Todos", inactive_hours=1)}, {"1", "4"})
+        self.assertEqual({ot for ot in self.ids({}) if db.is_inactive_record(ot)}, {"2", "3"})
+        self.assertEqual(len(self.ids({})), 4)
+
+    def test_inactive_missing_or_invalid_dates_and_unknown_presence(self):
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("UPDATE maximo SET Activo=0 WHERE OT IN ('1','2')")
+            conn.execute("UPDATE maximo SET Ultima_vez_visto='bad-date' WHERE OT='2'")
+            conn.execute("UPDATE maximo SET Activo=0, Inactivo_desde='bad-date', Ultima_vez_visto='2099-01-01' WHERE OT='3'")
+            conn.commit()
+        self.assertIsNone(db.next_inactive_expiry(24))
+        for hours in (0, 24):
+            self.assertEqual({r[0] for r in db.fetch_data("", "OT", "Todos", inactive_hours=hours)}, {"4"})
+            self.assertNotIn("REP", db.filter_choices(inactive_hours=hours)["types"])
+        self.assertEqual(len(self.ids({})), 4)
+
+    def test_hiding_keeps_all_records_and_removes_manual_deletion(self):
         import pandas as pd
         db.update_database_from_df(pd.DataFrame([
             ("1", "Radio cabina", "001", "2026-01-01", "TMB", "REP", "EN TALLER", "LAB")
         ]))
-        self.assertEqual(db.inactive_record_count(), 3)
-        self.assertEqual(db.delete_all_inactive_records(), 3)
-        with closing(sqlite3.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("SELECT OT FROM maximo ORDER BY OT").fetchall(), [("1",)])
+        self.assertEqual(len(db.fetch_data("", "OT", "Todos", inactive_hours=0)), 1)
+        self.assertEqual(set(self.ids({})), {"1", "2", "3", "4"})
+        for name in ("delete_inactive_record", "delete_all_inactive_records", "inactive_record_count"):
+            self.assertFalse(hasattr(db, name))
 
     def test_inactive_tracking_candidates_are_reconciled_safely(self):
         with closing(sqlite3.connect(self.path)) as conn:
@@ -132,14 +257,16 @@ class FilterTests(unittest.TestCase):
             conn.execute("UPDATE maximo SET Activo = 0, Seguimiento = 'APPR' WHERE OT = '2'")
             conn.execute("UPDATE maximo SET Activo = 0, Seguimiento = 'RETENIDO' WHERE OT = '3'")
             conn.commit()
-        self.assertEqual(db.inactive_tracking_candidates(), [("1", "EN TALLER"), ("2", "APPR")])
+        # Row 4 has unknown presence (Activo NULL): it is checked whatever its Seguimiento.
+        self.assertEqual(db.inactive_tracking_candidates(), [("4", None), ("2", "APPR"), ("1", "EN TALLER")])
         self.assertTrue(db.apply_reconciled_status("1", " DAR\u00a0SALIDA ", "2026-09-18T10:00:00"))
         with closing(sqlite3.connect(self.path)) as conn:
             self.assertEqual(conn.execute("SELECT Seguimiento FROM maximo WHERE OT='1'").fetchone()[0], "DAR SALIDA")
             self.assertEqual(conn.execute("SELECT Ultima_comprobacion_estado FROM maximo WHERE OT='1'").fetchone()[0], "2026-09-18T10:00:00")
             self.assertEqual(conn.execute("SELECT Seguimiento FROM maximo WHERE OT='2'").fetchone()[0], "APPR")
         self.assertTrue(db.apply_reconciled_status("2", "DAR SALIDA"))
-        self.assertFalse(db.apply_reconciled_status("3", "DAR SALIDA"))
+        # A direct read applies to any row, even one the queue would not visit (RETENIDO, Activo 0).
+        self.assertTrue(db.apply_reconciled_status("3", "DAR SALIDA"))
 
     def test_inactive_pending_warehouse_states_are_checked_until_terminal(self):
         with closing(sqlite3.connect(self.path)) as conn:
@@ -148,16 +275,16 @@ class FilterTests(unittest.TestCase):
             conn.execute("UPDATE maximo SET Activo=1, Seguimiento='DAR SALIDA' WHERE OT='3'")
             conn.execute("UPDATE maximo SET Activo=0, Seguimiento='CLOSE' WHERE OT='4'")
             conn.commit()
-        self.assertEqual(db.inactive_tracking_candidates(),[('1','DAR SALIDA'),('2','ISSUE')])
+        self.assertEqual(db.inactive_tracking_candidates(),[('2','ISSUE'),('1','DAR SALIDA')])
         self.assertEqual(db.inactive_tracking_candidate_count(),2)
         self.assertTrue(db.apply_reconciled_status('1','CLOSE'))
         self.assertTrue(db.apply_reconciled_status('2','ISSUE'))
-        self.assertFalse(db.apply_reconciled_status('3','CLOSE'))
-        self.assertFalse(db.apply_reconciled_status('4','ISSUE'))
-        # CLOSE leaves the queue. A still-pending OT respects the 24 h cooldown
-        # but remains eligible for an explicit user-requested recheck.
+        self.assertTrue(db.apply_reconciled_status('3','CLOSE'))   # active rows are resolved too
+        self.assertTrue(db.apply_reconciled_status('4','ISSUE'))   # and a closure can be reopened
+        # CLOSE leaves the queue. An OT verified as still open (outside the listing) respects the
+        # 24 h cooldown but is rechecked afterwards, because nothing else will tell that it closed.
         self.assertEqual(db.inactive_tracking_candidates(),[])
-        self.assertEqual(db.inactive_tracking_candidates(limit=None,minimum_age_hours=None),[('2','ISSUE')])
+        self.assertEqual(db.inactive_tracking_candidates(limit=None,minimum_age_hours=None),[('2','ISSUE'),('4','ISSUE')])
         with closing(sqlite3.connect(self.path)) as conn:
             self.assertEqual(conn.execute("SELECT Seguimiento,Activo FROM maximo WHERE OT='1'").fetchone(),('CLOSE',0))
             self.assertEqual(conn.execute("SELECT Seguimiento FROM maximo WHERE OT='2'").fetchone(),('ISSUE',))
@@ -172,15 +299,16 @@ class FilterTests(unittest.TestCase):
                 with closing(sqlite3.connect(self.path)) as conn:
                     self.assertEqual(conn.execute("SELECT Seguimiento FROM maximo WHERE OT='1'").fetchone()[0],status)
 
-    def test_priority_candidates_ignore_the_24_hour_cooldown(self):
+    def test_explicit_unfiltered_query_includes_recent_observations(self):
         with closing(sqlite3.connect(self.path)) as conn:
             conn.execute(
                 "UPDATE maximo SET Activo = 0, Seguimiento = 'EN TALLER', Ultima_comprobacion_estado = ? WHERE OT = '1'",
                 (datetime.now().isoformat(timespec="seconds"),),
             )
             conn.commit()
-        self.assertEqual(db.inactive_tracking_candidates(), [])
-        self.assertEqual(db.inactive_tracking_candidates(limit=None, minimum_age_hours=None), [("1", "EN TALLER")])
+        self.assertEqual(db.inactive_tracking_candidates(), [("4", None), ("3", "EN TALLER"), ("2", "RETENIDO")])
+        self.assertEqual(db.inactive_tracking_candidates(limit=None, minimum_age_hours=None),
+                         [("4", None), ("3", "EN TALLER"), ("2", "RETENIDO"), ("1", "EN TALLER")])
 
     def test_migration_preserves_original_backup_and_runs_once(self):
         with closing(sqlite3.connect(self.path)) as conn:
@@ -304,6 +432,94 @@ class FilterTests(unittest.TestCase):
             self.assertEqual(window.table.rowCount(), 1)
             self.assertEqual(window.table.item(0, 1).text(), "1")
 
+    def test_qt_hide_save_restore_search_and_incremental_refresh(self):
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("UPDATE maximo SET Activo=0 WHERE OT='3'")
+            conn.commit()
+        with self.qt_window() as (window, qt):
+            combo = window.inactive_visibility_combo
+            self.assertTrue(window.settings_tabs.widget(1).isAncestorOf(combo))
+            self.assertFalse(window.inactive_grace_spin.isEnabled())
+            window.client_combo.set_options(["TMB", "OTRO"], ["OTRO"])
+            combo.setCurrentIndex(combo.findData("hide"))
+            self.assertTrue(window.settings_dirty())
+            self.assertEqual(window.table.rowCount(), 4)
+            self.assertTrue(window.save_settings(show_feedback=False))
+            self.assertFalse(window.settings_dirty())
+            self.assertEqual(window.table.rowCount(), 0)
+            self.assertNotIn("OTRO", window.filter_choices_cache["clients"])
+            window.clear_filters()
+            self.assertIn("3 resultados", window.result_label.text())
+            self.assertFalse(hasattr(window, "delete_all_inactive"))
+            self.assertFalse(hasattr(window, "delete_inactive"))
+            self.assertFalse(any("Eliminar" in button.text()
+                                 for button in window.information_card.findChildren(qt.QPushButton)))
+            window.warehouse_row_updated("3", "CLOSE")
+            self.assertNotIn("CLOSE", window.filter_choices_cache["tracking"])
+            self.assertEqual(window.table.rowCount(), 3)
+            window.profiles = {"Otro": {"search": "", "search_by": "OT", "client": "OTRO",
+                                        "advanced": validate_filters({})}}
+            item = qt.QListWidgetItem("Otro")
+            item.setData(qt.Qt.UserRole, "Otro")
+            window.load_selected_profile(item)
+            self.assertEqual(window.table.rowCount(), 0)
+            dialog = qt.AdvancedFiltersDialog(window.filter_choices_cache, window.effective_advanced_filters(), window)
+            self.assertEqual(dialog.filters()["clients"], ["OTRO"])
+            self.assertIn("sin resultados", dialog.lists["clients"].selectedItems()[0].text())
+            dialog.reset()
+            self.assertEqual(dialog.filters()["clients"], [])
+            window._filter_linked_ot("3")
+            self.assertEqual(window.table.rowCount(), 0)
+            self.assertIn("oculta", window.status.currentMessage())
+            self.assertFalse(window.export_button.isEnabled())
+            window._filter_linked_ot("999")
+            self.assertIn("no está en el listado local", window.status.currentMessage())
+            window._filter_linked_ot("3")
+            combo.setCurrentIndex(combo.findData("show"))
+            self.assertTrue(window.save_settings(show_feedback=False))
+            self.assertEqual(window.table.item(0, 1).text(), "3")
+            self.assertIn("OTRO", window.filter_choices_cache["clients"])
+            self.assertTrue(db.is_inactive_record("3"))
+
+    def test_qt_grace_expires_while_open_including_during_excel_dialog(self):
+        seen = datetime(2026, 1, 15, 10)
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("UPDATE maximo SET Activo=0, Ultima_vez_visto='2026-01-01', Inactivo_desde=? WHERE OT='3'", (seen.isoformat(),))
+            conn.execute("UPDATE maximo SET Activo=0, Inactivo_desde=? WHERE OT='2'", (seen.replace(hour=11).isoformat(),))
+            conn.commit()
+        with self.qt_window() as (window, qt), patch("time.time", return_value=seen.timestamp()) as now:
+            combo = window.inactive_visibility_combo
+            combo.setCurrentIndex(combo.findData("grace"))
+            self.assertTrue(window.inactive_grace_spin.isEnabled())
+            window.inactive_grace_spin.setValue(2)
+            self.assertTrue(window.save_settings(show_feedback=False))
+            self.assertEqual(window.cfg.inactive_hours, 2)
+            self.assertTrue(window._inactive_timer.isActive())
+            self.assertEqual(window.table.rowCount(), 4)
+            with patch.object(window, "_start_task") as task:
+                window.start_background_information()
+                db.apply_reconciled_status("3", "CLOSE")
+                task.call_args.args[1](1)
+            self.assertIn("CLOSE", window.filter_choices_cache["tracking"])
+            now.return_value += 7201
+            window._inactive_timer.timeout.emit()
+            self.assertEqual(window.table.rowCount(), 3)
+            self.assertNotIn("CLOSE", window.filter_choices_cache["tracking"])
+            self.assertNotIn("OTRO", window.filter_choices_cache["clients"])
+            self.assertTrue(window._inactive_timer.isActive())
+            def choose_path(*args):
+                now.return_value += 3600
+                return "test.xlsx", ""
+            with patch.object(qt.QFileDialog, "getSaveFileName", side_effect=choose_path), \
+                 patch.object(qt, "write_workorders_xlsx", return_value=2) as export, \
+                 patch.object(qt.QMessageBox, "information"):
+                window.export_current_list()
+            _, _, rows, index = export.call_args.args
+            self.assertEqual({row[index] for row in rows}, {"1", "4"})
+            self.assertFalse(window._inactive_timer.isActive())
+            self.assertIn("2 resultados", window.result_label.text())
+            self.assertEqual({ot for ot in self.ids({}) if db.is_inactive_record(ot)}, {"2", "3"})
+
     def test_qt_saved_profile_applies_filters_and_can_be_cleared(self):
         with self.qt_window() as (window, qt):
             name = "TMB pendientes"
@@ -355,7 +571,7 @@ class FilterTests(unittest.TestCase):
 
             with patch.object(window, '_credentials_ready', return_value=True), \
                  patch.object(window, '_start_task') as task, \
-                 patch.object(window, 'start_background_reconcile'):
+                 patch.object(window, 'start_background_information'):
                 window.update_now()
                 with closing(sqlite3.connect(self.path)) as conn:
                     conn.execute("UPDATE maximo SET Seguimiento='DAR SALIDA' WHERE OT='1'")
@@ -380,36 +596,55 @@ class FilterTests(unittest.TestCase):
             window.refresh_table()
             self.assertFalse(window.table.selectionModel().selectedRows())
 
+    def test_priority_reconciliation_obeys_batch_and_cooldown(self):
+        with self.qt_window() as (window, qt), \
+             patch.object(window, '_credentials_ready', return_value=True), \
+             patch.object(window, '_start_task') as task, \
+             patch.object(qt, 'read_workorder_information') as reconcile, \
+             patch.object(qt.QMessageBox, 'question', return_value=qt.QMessageBox.Yes) as ask:
+            window.cfg.set_information("status", 1)
+            window.start_priority_information()
+            self.assertIn("hasta 1", ask.call_args.args[2])
+            task.call_args.args[0](None)
+            reconcile.assert_called_once()
+            self.assertEqual(reconcile.call_args.kwargs['limit'], 1)
+            self.assertEqual(reconcile.call_args.kwargs['preset'], 'status')
+            self.assertEqual(reconcile.call_args.kwargs['job_priority'], qt.MANUAL)
+            self.assertNotIn('minimum_age_hours', reconcile.call_args.kwargs)
+            with patch.object(qt.QMessageBox, 'information'):
+                task.call_args.args[1](0)
+
     def test_settings_pending_counts_follow_saved_results(self):
         with closing(sqlite3.connect(self.path)) as conn:
             conn.execute("UPDATE maximo SET Activo=1")
             conn.execute("UPDATE maximo SET Activo=0 WHERE OT='1'")
             conn.commit()
 
-        with self.qt_window() as (window, _qt):
+        from config import AppConfig
+        with self.qt_window(AppConfig(information_preset="full")) as (window, _qt):
             window.navigate_to(1)
-            self.assertIn('1 OT', window.reconcile_pending_label.text())
-            self.assertIn('3 OT', window.fault_pending_label.text())
-            self.assertIn('3 OT', window.detail_pending_label.text())
+            self.assertEqual(db.information_counts('full'), (1, 3))
+            self.assertIn('4 OT', window.information_pending_label.text())
 
             with patch.object(window, '_credentials_ready', return_value=True), \
                  patch.object(window, '_start_task') as task:
                 window.refresh_selected_information(('1', '2'))
                 db.apply_observed_status('1', 'CLOSE')
                 db.apply_fault_description('2', '')
+                task.call_args.kwargs['progress'](1, 2, '2')
+
+                self.assertEqual(db.information_counts('full'), (0, 3))
+                self.assertIn('3 OT', window.information_pending_label.text())
                 db.apply_detailed_description('2', '', '')
                 task.call_args.kwargs['progress'](2, 2, '2')
-
-                self.assertIn('0 OT', window.reconcile_pending_label.text())
-                self.assertIn('2 OT', window.fault_pending_label.text())
-                self.assertIn('2 OT', window.detail_pending_label.text())
+                self.assertIn('2 OT', window.information_pending_label.text())
                 task.call_args.args[1](3)
 
     def test_zero_count_update_still_refreshes_presence_and_last_seen(self):
         with self.qt_window() as (window, qt):
             with patch.object(window,'_credentials_ready',return_value=True), \
                  patch.object(window,'_start_task') as task, \
-                 patch.object(window,'start_background_reconcile'):
+                 patch.object(window,'start_background_information'):
                 window.update_now()
                 with closing(sqlite3.connect(self.path)) as conn:
                     conn.execute("UPDATE maximo SET Activo=0,Ultima_vez_visto='2026-11-10T12:00:00' WHERE OT='1'")
@@ -446,11 +681,12 @@ class FilterTests(unittest.TestCase):
             self.assertTrue(window.refresh_table())
             row=next(r for r in range(window.table.rowCount()) if window.table.item(r,1).text()=='1')
             self.assertEqual(window.table.item(row,2).text(),'Nueva descripción')
-            window.cfg.detailed_descriptions_enabled=True
+            window.cfg.set_information('full', 5)
+            window.cfg.table_hidden_columns = ['Avería']
             self.assertTrue(window.refresh_table())
             row=next(r for r in range(window.table.rowCount()) if window.table.item(r,1).text()=='1')
             self.assertFalse(window.table.item(row,2).icon().isNull())
-            window.cfg.fault_descriptions_enabled=True
+            window.cfg.table_hidden_columns = []
             self.assertTrue(window.refresh_table())
             row=next(r for r in range(window.table.rowCount()) if window.table.item(r,1).text()=='1')
             self.assertTrue(window.table.item(row,2).icon().isNull())
